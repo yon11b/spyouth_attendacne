@@ -1,0 +1,7 @@
+﻿1. Keep your local .env.local and private/ files; do not upload them to GitHub.
+2. Run npm run copy:web to generate the app bundle and private/Code.gs.
+3. Paste private/Code.gs (not the unconfigured root Code.gs) into Apps Script.
+4. Keep or configure the server ACCESS_KEY script property, then deploy a new version of the existing web app.
+5. Run npm run android:sync, rebuild the APK, and install it.
+
+The app uses the 2027 main attendance sheet. Existing device settings override build defaults.

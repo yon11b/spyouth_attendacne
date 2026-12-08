@@ -1,0 +1,29 @@
+# Private settings and personal data
+.env
+.env.*
+!.env.example
+private/
+config.local.js
+initial-roster.csv
+initial-roster.json
+*.jks
+*.keystore
+*.pem
+
+# Generated bundles contain local settings
+www/
+android/app/src/main/assets/public/
+*.apk
+*.aab
+
+# Dependencies and machine-specific files
+node_modules/
+.gradle-user-home/
+.gradle/
+.idea/
+**/local.properties
+**/build/
+*.log
+*.hprof
+.DS_Store
+Thumbs.db

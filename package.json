@@ -1,0 +1,21 @@
+{
+  "name": "attendance",
+  "version": "1.0.0",
+  "description": "휴대폰 화면에 맞춘 출석 관리 웹앱 초안입니다. 이름 추가·수정·삭제, 회원/제적/군복무/유학/기타 분류, 출석/결석/지각 체크, 구역 관리와 이름 이동, CSV 명단 가져오기·내보내기를 지원합니다. 데이터는 현재 기기의 브라우저에 저장됩니다.",
+  "main": "index.js",
+  "scripts": {
+    "test": "node scripts/test-roster.cjs && node scripts/test-config.mjs",
+    "copy:web": "node scripts/copy-web.mjs",
+    "start": "npm run copy:web && npx serve www",
+    "android:sync": "npm run copy:web && npx cap sync android",
+    "android:open": "npx cap open android"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@capacitor/android": "^9.1.0",
+    "@capacitor/cli": "^8.6.3",
+    "@capacitor/core": "^9.1.0"
+  }
+}
