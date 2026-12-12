@@ -132,6 +132,8 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 .group-card-header button { border: 0; color: #8b8fa0; background: transparent; font-size: 12px; }
 .member-chips { display: flex; flex-wrap: wrap; gap: 7px; }
 .member-chip { padding: 7px 10px; border: 1px solid #e5e2ff; border-radius: 999px; color: #5e56ad; background: #f7f6ff; font-size: 11px; }
+.member-chip.group-leader-chip { border-color: #d9c77b; color: #514313; background: #fff9df; }
+.group-leader-badge { display: inline-block; margin-right: 6px; padding: 2px 5px; border-radius: 999px; color: #67520a; background: #f0df9c; font-size: 9px; font-weight: 800; vertical-align: 1px; }
 .unassigned-wrap { margin-top: 22px; }
 .count-badge { min-width: 25px; padding: 5px 8px; border-radius: 999px; color: var(--primary-dark); background: var(--primary-soft); text-align: center; font-size: 11px; font-weight: 700; }
 .settings-card { padding: 18px; }
@@ -231,3 +233,17 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 .member-check input { width: 18px !important; min-height: 18px !important; margin: 0 !important; accent-color: var(--primary); }
 .member-check span { font-size: 12px; font-weight: 600; }
 @media (max-width: 360px) { .people-controls { grid-template-columns: 1fr; } }
+
+#deleteMemberDialog { padding: 22px 20px 20px; }
+#deleteMemberDialog .dialog-grabber { margin: 0 auto 18px; }
+#deleteMemberDialog .dialog-title { margin-bottom: 12px; }
+#deleteMemberDialog .dialog-help { margin: 0 0 18px; }
+#deleteMemberDialog label { margin-top: 16px; }
+#deleteMemberDialog select,
+#deleteMemberDialog textarea { width: 100%; margin-top: 8px; padding: 12px 13px; border: 1px solid #e1e2ea; border-radius: 12px; color: var(--ink); background: #fff; font: inherit; font-size: 14px; }
+#deleteMemberDialog select { min-height: 46px; }
+#deleteMemberDialog textarea { min-height: 92px; resize: vertical; line-height: 1.5; }
+#deleteMemberDialog .dialog-actions { gap: 10px; margin-top: 24px; }
+#deleteMemberDialog .dialog-actions button { min-width: 76px; min-height: 43px; }
+.member-row-editable { cursor: pointer; }
+.member-row-editable:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }

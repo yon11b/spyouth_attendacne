@@ -35,14 +35,13 @@
   let syncBusy = false;
   let supportsDateOnlyAttendance = false;
   let dateChangeBusy = false;
-  let queuedDateLoad = '';
   const pendingAttendanceVerifications = new Set();
   let calendarMonth = Number(selectedDate.slice(5, 7)) - 1;
   let attendanceDirty = false;
   let lastSyncTime = null;
 
   function emptyState() {
-    return { members: [], groups: [], attendance: {} };
+    return { members: [], groups: [], attendance: {}, groupLeaders: {} };
   }
 
   function loadState() {
@@ -50,6 +49,7 @@
       const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
       if (parsed && Array.isArray(parsed.members) && Array.isArray(parsed.groups)) {
         parsed.attendance ||= {};
+        parsed.groupLeaders ||= {};
         parsed.pendingMemberEvents ||= [];
         parsed.members = parsed.members.map(normalizeMember);
         const inactiveIds = parsed.members.filter(member => member.active === false).map(member => member.id);
@@ -214,14 +214,14 @@
     });
   }
 
-  async function pushSnapshot(config, date) {
+  async function pushSnapshot(config, date, dateAvailable = state.attendanceDateAvailable) {
     const day = state.attendance[date] ||= {};
     const snapshot = {
       sourceSpreadsheetId: SOURCE_SPREADSHEET_ID,
       date,
         members: state.members.map(member => ({ ...member, profileChanged: (state.pendingMemberIds || []).includes(member.id) })),
       groups: state.groups,
-      attendance: (state.attendanceDateAvailable === false ? [] : attendanceSyncMembers(date)).map(member => {
+      attendance: (dateAvailable === false ? [] : attendanceSyncMembers(date)).map(member => {
         const record = day[member.id] || {};
         return { memberId: member.id, status: record.status || '', updatedAt: record.updatedAt || new Date(0).toISOString(),
           guest: member.guest === true || !member.isMember ? { name: cleanPersonName(member.name), isMember: false } : undefined };
@@ -273,6 +273,7 @@
         const local = localMembers.get(member.id);
         member.groupId = local.groupId;
         member.name = local.name;
+        member.peerGroup = local.peerGroup;
         member.tag = local.tag;
         member.isMember = local.isMember;
         member.active = local.active;
@@ -294,6 +295,7 @@
     state.attendanceDateAvailable = remote.attendanceDateAvailable !== false;
     state.supportsNonmemberAttendance = remote.supportsNonmemberAttendance === true;
     supportsDateOnlyAttendance = remote.supportsDateOnlyAttendance === true;
+    state.groupLeaders = remote.groupLeaders && typeof remote.groupLeaders === 'object' ? remote.groupLeaders : (state.groupLeaders || {});
     state.groups = (state.syncDirty ? mergeById(state.groups, remote.groups) : remote.groups || []).map(item => ({ active: true, ...item }));
     state.attendance[date] ||= {};
     if (!mergeAttendance) return;
@@ -350,8 +352,27 @@
     showSyncStatus('Google Sheets와 동기화 중…', 'busy');
     let pushedRevision = null;
     try {
+      const startedDate = selectedDate;
       const before = await jsonpPull(config, syncDate);
+      // 동기화 도중 사용자가 날짜를 바꿨고 보낼 변경도 없다면, 이전 날짜 기준의 pull 결과는 버린다.
+      // (새 날짜는 changeAttendanceDate → loadAttendanceDate가 이미 따로 불러오는 중)
+      if (selectedDate !== startedDate && !state.syncDirty) {
+        showSyncStatus(lastSyncTime ? `동기화됨 · ${new Date(lastSyncTime).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '연결 확인 중', lastSyncTime ? 'ok' : 'busy');
+        return false;
+      }
+      // 보낼 변경이 있으면 syncDate 기준으로 병합·전송은 하되, 화면에 보이는 다른 날짜의 상태는 덮어쓰지 않는다.
+      const viewingOtherDate = selectedDate !== syncDate;
+      const viewedDateAvailable = state.attendanceDateAvailable;
+      const viewedGuests = viewingOtherDate
+        ? state.members.filter(member => member.guest === true && (state.attendance[selectedDate] || {})[member.id])
+        : [];
       mergeRemoteData(before, syncDate, !pendingAttendanceDates().includes(syncDate));
+      const syncDateAvailable = before.attendanceDateAvailable !== false;
+      if (viewingOtherDate) {
+        state.attendanceDateAvailable = viewedDateAvailable;
+        const keptIds = new Set(state.members.map(member => member.id));
+        viewedGuests.forEach(guest => { if (!keptIds.has(guest.id)) state.members.push(guest); });
+      }
       saveState(false);
       if (state.syncDirty) {
         const revision = state.localRevision || 0;
@@ -361,7 +382,7 @@
         const guestRecords = attendanceSyncMembers(syncDate).filter(member => !member.isMember)
           .map(member => ({ id: member.id, status: syncDay[member.id]?.status || '' }));
         const memberEvents = [...(state.pendingMemberEvents || [])];
-        await pushSnapshot(config, syncDate);
+        await pushSnapshot(config, syncDate, syncDateAvailable);
         pushedRevision = revision;
         pendingAttendanceVerifications.add(syncDate);
         setTimeout(() => verifySyncInBackground(config, syncDate, revision, pending, guestRecords, memberEvents), 0);
@@ -381,11 +402,7 @@
       return false;
     } finally {
       syncBusy = false;
-      if (queuedDateLoad) {
-        const nextDate = queuedDateLoad;
-        queuedDateLoad = '';
-        loadAttendanceDate(nextDate);
-      } else if (pushedRevision !== null && state.syncDirty
+      if (pushedRevision !== null && state.syncDirty
           && ((state.localRevision || 0) !== pushedRevision
             || pendingAttendanceDates().some(date => !pendingAttendanceVerifications.has(date)))) queueSync();
     }
@@ -406,7 +423,7 @@
           if (saved) throw new Error('청년 삭제가 시트에 저장되지 않았어요. 최신 Code.gs를 배포한 뒤 다시 동기화해 주세요.');
           continue;
         }
-        if (!saved || saved.isMember !== sent.isMember || saved.groupId !== sent.groupId
+        if (!saved || saved.isMember !== sent.isMember || saved.groupId !== sent.groupId || normalizePeerGroup(saved.peerGroup) !== normalizePeerGroup(sent.peerGroup)
             || cleanPersonName(saved.name) !== cleanPersonName(sent.name) || normalizeTag(saved.tag) !== normalizeTag(sent.tag)) {
           throw new Error('회원·구역 변경이 시트에 저장되지 않았어요. 최신 Code.gs 배포 후 다시 동기화해 주세요.');
         }
@@ -454,13 +471,13 @@
 
   async function changeAttendanceDate(date) {
     if (!meetingDates().includes(date) || date === selectedDate) return;
-    if (dateChangeBusy) return;
+    // 진행 중인 동기화나 이전 날짜 로드를 기다리지 않고 새 날짜를 바로 불러온다.
+    // 늦게 도착한 이전 응답은 syncNow / loadAttendanceDate에서 selectedDate를 비교해 버린다.
     dateChangeBusy = true;
     clearTimeout(syncTimer);
     selectedDate = date;
     state.attendanceDateAvailable = false;
     renderAttendance();
-    if (syncBusy) { queuedDateLoad = date; return; }
     await loadAttendanceDate(date);
   }
 
@@ -469,7 +486,7 @@
       const config = getSyncConfig();
       if (!config.url || !config.key) throw new Error('Google Sheets 연결 설정이 필요해요.');
       const remote = await jsonpPull(config, date, supportsDateOnlyAttendance ? 'attendance' : 'pull');
-      if (!remote.ok) throw new Error(remote.error || '?? ?? ???? ???? ????.');
+      if (!remote.ok) throw new Error(remote.error || '날짜 출석을 불러오지 못했어요.');
       if (selectedDate !== date) return;
       if (remote.supportsDateOnlyAttendance === true && Array.isArray(remote.attendance)
           && remote.rosterSource === '2027-main-sheet') {
@@ -631,7 +648,7 @@
     const avatar = esc((member.name || '?').trim().slice(0, 1));
     const peer = member.peerGroup ? `${esc(member.peerGroup)}\uB610\uB798` : '\uB610\uB798 \uBBF8\uB4F1\uB85D';
     if (mode === 'attendance') {
-      return `<article class="member-row ${status}" data-member-id="${esc(member.id)}">
+      return `<article class="member-row ${status} member-row-editable" data-member-id="${esc(member.id)}" role="button" tabindex="0" aria-label="${esc(member.name)} 정보 수정">
         <div class="member-avatar">${avatar}</div>
         <div class="member-info"><div class="member-name-line"><b>${esc(member.name)}</b><span class="membership-badge ${member.isMember ? 'member' : 'nonmember'}">${member.isMember ? '\uD68C\uC6D0' : '\uBE44\uD68C\uC6D0'}</span></div><small>${esc(group)} \u00B7 ${peer} \u00B7 ${esc(member.tag || TAGS[0])}</small></div>
         <button type="button" class="attendance-toggle ${status}" data-attendance-toggle="${esc(member.id)}" aria-label="${esc(member.name)} \uCD9C\uC11D: ${statusText(status)}">${statusText(status)}</button>
@@ -641,7 +658,7 @@
       <div class="member-avatar">${avatar}</div>
       <div class="member-info"><div class="member-name-line"><b>${esc(member.name)}</b><span class="membership-badge ${member.isMember ? 'member' : 'nonmember'}">${member.isMember ? '\uD68C\uC6D0' : '\uBE44\uD68C\uC6D0'}</span></div><small>${esc(group)} \u00B7 ${peer} \u00B7 ${esc(member.tag || TAGS[0])}</small></div>
       <button type="button" data-edit-member="${esc(member.id)}">\uC218\uC815</button>
-      <button type="button" data-delete-member="${esc(member.id)}">\uC0AD\uC81C</button>
+      <button type="button" data-delete-member="${esc(member.id)}">\uC81C\uC801</button>
     </article>`;
   }
 
@@ -665,10 +682,10 @@
     const dateSelect = $('#attendanceDate');
     if (dateSelect) {
       dateSelect.textContent = `${dateLabel(selectedDate)} ▾`;
-      dateSelect.disabled = dateChangeBusy;
+      dateSelect.disabled = false;
     }
-    if ($('#previousDate')) $('#previousDate').disabled = dateChangeBusy || selectedDate === dates[0];
-    if ($('#nextDate')) $('#nextDate').disabled = dateChangeBusy || selectedDate === dates[dates.length - 1];
+    if ($('#previousDate')) $('#previousDate').disabled = selectedDate === dates[0];
+    if ($('#nextDate')) $('#nextDate').disabled = selectedDate === dates[dates.length - 1];
     renderFilters($('#attendanceFilters'), attendanceFilter, value => { attendanceFilter = value; attendanceFilterClicked = true; renderAttendance(); }, registeredMembers);
     const filterCount = $('#attendanceFilterCount');
     if (filterCount) {
@@ -706,10 +723,21 @@
     if (ring) ring.style.setProperty('--progress', `${percent}%`);
     if (list) list.onclick = event => {
       const button = event.target.closest('[data-attendance-toggle]');
-      if (!button) return;
-      const id = button.dataset.attendanceToggle;
-      const next = currentStatus(id) === 'present' ? '' : 'present';
-      setStatus(id, next);
+      if (button) {
+        const id = button.dataset.attendanceToggle;
+        const next = currentStatus(id) === 'present' ? '' : 'present';
+        setStatus(id, next);
+        return;
+      }
+      const row = event.target.closest('.member-row[data-member-id]');
+      if (row) openMemberDialog(row.dataset.memberId);
+    };
+    if (list) list.onkeydown = event => {
+      if ((event.key !== 'Enter' && event.key !== ' ') || event.target.closest('[data-attendance-toggle]')) return;
+      const row = event.target.closest('.member-row[data-member-id]');
+      if (!row) return;
+      event.preventDefault();
+      openMemberDialog(row.dataset.memberId);
     };
   }
 
@@ -742,10 +770,19 @@
     if (area) {
       area.innerHTML = state.groups.filter(group => group.active !== false && !/^\?+$/.test(group.name.trim()))
         .sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true })).map(group => {
-        const members = state.members.filter(member => member.active !== false && member.isMember === true && member.groupId === group.id);
+        const leaderName = cleanPersonName(state.groupLeaders?.[group.name] || '').toLocaleLowerCase('ko-KR');
+        const members = state.members.filter(member => member.active !== false && member.groupId === group.id)
+          .sort((a, b) => {
+            const aIsLeader = leaderName && cleanPersonName(a.name).toLocaleLowerCase('ko-KR') === leaderName;
+            const bIsLeader = leaderName && cleanPersonName(b.name).toLocaleLowerCase('ko-KR') === leaderName;
+            return Number(Boolean(bIsLeader)) - Number(Boolean(aIsLeader));
+          });
         return `<section class="group-card" data-group-id="${esc(group.id)}">
           <div class="group-card-header"><h3>${esc(group.name)} <span class="member-meta">${members.length}명</span></h3><button type="button" data-delete-group="${esc(group.id)}">그룹 삭제</button></div>
-          <div class="member-chips">${members.length ? members.map(member => `<button type="button" class="member-chip" data-edit-member="${esc(member.id)}">${esc(member.name)}</button>`).join('') : '<span class="member-meta">아직 배정된 청년이 없어요</span>'}</div>
+          <div class="member-chips">${members.length ? members.map(member => {
+            const isLeader = leaderName && cleanPersonName(member.name).toLocaleLowerCase('ko-KR') === leaderName;
+            return `<button type="button" class="member-chip${isLeader ? ' group-leader-chip' : ''}" data-edit-member="${esc(member.id)}">${isLeader ? '<span class="group-leader-badge">구역장</span>' : ''}${esc(member.name)}</button>`;
+          }).join('') : '<span class="member-meta">아직 배정된 청년이 없어요</span>'}</div>
         </section>`;
       }).join('');
       area.onclick = event => {
@@ -797,6 +834,7 @@
     form?.reset();
     $('#memberId').value = member?.id || '';
     $('#memberName').value = member?.name || '';
+    $('#memberPeerGroup').value = member?.peerGroup || '';
     $('#memberTag').value = normalizeTag(member?.tag || TAGS[0]);
     $('#memberIsMember').checked = member ? member.isMember === true : true;
     renderGroups();
@@ -810,10 +848,9 @@
   function deleteMember(id) {
     const member = state.members.find(item => item.id === id);
     if (!member) return;
-    $('#deleteMemberName').textContent = `${member.name} 청년을 삭제하는 이유를 선택해 주세요.`;
+    $('#deleteMemberName').textContent = `${member.name} 청년 제적 사유를 선택해 주세요.`;
     $('#deleteMemberReason').value = '';
-    $('#deleteMemberOther').value = '';
-    $('#deleteMemberOtherWrap').classList.add('hidden');
+    $('#deleteMemberNote').value = '';
     closeDialog($('#memberDialog'));
     showDialog($('#deleteMemberDialog'));
     $('#deleteMemberConfirm').dataset.memberId = id;
@@ -822,12 +859,14 @@
   function confirmDeleteMember() {
     const id = $('#deleteMemberConfirm').dataset.memberId;
     const member = state.members.find(item => item.id === id);
-    const selectedReason = $('#deleteMemberReason').value;
-    const reason = selectedReason === '직접 입력' ? $('#deleteMemberOther').value.trim() : selectedReason;
+    const reason = $('#deleteMemberReason').value;
+    const note = $('#deleteMemberNote').value.trim();
     if (!member) return closeDialog($('#deleteMemberDialog'));
-    if (!selectedReason || (selectedReason === '직접 입력' && !reason)) return showToast('삭제 이유를 선택하거나 입력해 주세요.');
+    if (!reason) return showToast('제적 이유를 선택해 주세요.');
+    state.pendingMemberEvents = (state.pendingMemberEvents || []).filter(event =>
+      !(event.type === 'created' && event.memberId === id));
     queueMemberEvent({ type: 'deleted', memberId: id, name: cleanPersonName(member.name), fromMember: member.isMember === true,
-      toMember: null, reason });
+      toMember: null, reason, note });
     member.active = false;
     member.updatedAt = new Date().toISOString();
     state.pendingMemberIds = [...new Set([...(state.pendingMemberIds || []), id])];
@@ -837,7 +876,7 @@
     saveState();
     renderAll();
     closeDialog($('#deleteMemberDialog'));
-    showToast('청년을 삭제했어요.');
+    showToast('청년을 제적했어요.');
   }
 
   function deleteGroup(id) {
@@ -904,6 +943,7 @@
       }
       const newMember = normalizeMember({ id: makeId(), name: item.name, tag: item.tag, isMember: item.isMember, peerGroup: item.peerGroup || '', groupId, active: true, updatedAt: new Date().toISOString() });
       state.members.push(newMember);
+      state.pendingMemberIds = [...new Set([...(state.pendingMemberIds || []), newMember.id])];
       queueMemberEvent({ type: 'created', memberId: newMember.id, name: cleanPersonName(newMember.name), fromMember: null, toMember: newMember.isMember, reason: '' });
       added++;
     });
@@ -988,7 +1028,6 @@
     $('#calendarDays').addEventListener('click', event => {
       const button = event.target.closest('[data-calendar-date]');
       if (!button || button.disabled) return;
-      if (dateChangeBusy) return showToast('날짜별 출석을 불러오는 중이에요.');
       closeDialog($('#attendanceCalendar'));
       changeAttendanceDate(button.dataset.calendarDate);
     });
@@ -1059,6 +1098,7 @@
       const id = $('#memberId').value;
       const tag = normalizeTag($('#memberTag').value);
       const name = profileName($('#memberName').value, tag);
+      const peerGroup = normalizePeerGroup($('#memberPeerGroup').value);
       const isMember = $('#memberIsMember').checked;
       const groupId = $('#memberGroup').value;
       if (!name) return;
@@ -1068,8 +1108,9 @@
       if (id) {
         const member = state.members.find(item => item.id === id);
         const wasMember = member.isMember === true;
-        const newId = member.isMember === false && isMember ? stableMemberId({...member,name}) : id;
-        Object.assign(member, { id:newId, name, tag, isMember, groupId, active: true, updatedAt: new Date().toISOString() });
+        // 회원 상태 변경은 시트의 기존 행과 출석 이력을 그대로 사용한다.
+        const newId = id;
+        Object.assign(member, { id:newId, name, peerGroup, tag, isMember, groupId, active: true, updatedAt: new Date().toISOString() });
         if (wasMember !== isMember) queueMemberEvent({ type: 'membership_changed', memberId: newId, name: cleanPersonName(name), fromMember: wasMember, toMember: isMember, reason: '' });
         if (isMember) member.guest = false;
         migrateAttendanceId(id,newId);
@@ -1080,18 +1121,14 @@
         state.attendanceMemberIds = [...attendanceIds];
       } else {
         const newId = makeId();
-        state.members.push({ id: newId, name, tag, isMember, groupId, active: true, updatedAt: new Date().toISOString() });
+        state.members.push({ id: newId, name, peerGroup, tag, isMember, groupId, active: true, updatedAt: new Date().toISOString() });
+        state.pendingMemberIds = [...new Set([...(state.pendingMemberIds || []), newId])];
         queueMemberEvent({ type: 'created', memberId: newId, name: cleanPersonName(name), fromMember: null, toMember: isMember, reason: '' });
       }
       saveState(); renderAll(); closeDialog($('#memberDialog'));
       showToast(id ? '청년 정보를 수정했어요.' : '청년을 추가했어요.');
     });
     $('#deleteMember').addEventListener('click', () => deleteMember($('#memberId').value));
-    $('#deleteMemberReason').addEventListener('change', () => {
-      const custom = $('#deleteMemberReason').value === '직접 입력';
-      $('#deleteMemberOtherWrap').classList.toggle('hidden', !custom);
-      if (custom) setTimeout(() => $('#deleteMemberOther')?.focus(), 50);
-    });
     $('#deleteMemberConfirm').addEventListener('click', confirmDeleteMember);
     $('#deleteMemberCancel').addEventListener('click', () => closeDialog($('#deleteMemberDialog')));
     $('#deleteMemberClose').addEventListener('click', () => closeDialog($('#deleteMemberDialog')));

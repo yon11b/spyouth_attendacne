@@ -296,18 +296,24 @@ assert.equal(t.profileName('테스트청년(군복무)','유학'),'테스트청�
 assert.equal(t.normalizeMember({name:'테스트청년\n(군복무)',tag:'군복무'}).name,'테스트청년(군복무)');
 console.log('PASS: automatic name classification and annotation removal/replacement');
 
-// Date navigation is immediate and queues a read while a sync is in progress.
+// Date navigation is immediate and loads the new date right away even while a sync is in progress.
 const navigation = vm.createContext({localStorage:{getItem:()=>null},console,clearTimeout,document:{querySelector:()=>({value:''})}});
 vm.runInContext(source.slice(0,source.lastIndexOf('  ensureSyncUI();')) + `
 globalThis.navigation = {
-  dates: meetingDates, cells: calendarCells, change: changeAttendanceDate, date:()=>selectedDate,
+  dates: meetingDates, cells: calendarCells, change: changeAttendanceDate, date:()=>selectedDate, sync: syncNow,
+  staleSetup:()=>{
+    selectedDate='2027-01-03'; state=emptyState(); state.syncDirty=false; syncBusy=false;
+    globalThis.merged=[]; renderAttendance=()=>{}; renderAll=()=>{}; showToast=()=>{}; showSyncStatus=()=>{}; saveState=()=>{};
+    getSyncConfig=()=>({url:'https://script.google.com/macros/s/test/exec',key:'x'});
+    mergeRemoteData=(remote,date)=>{ globalThis.merged.push(date); };
+    jsonpPull=async(config,date)=>{ selectedDate='2027-01-10'; return {ok:true,date,attendanceDateAvailable:true}; };
+  },
   setup:(busy)=>{
     selectedDate='2027-01-03'; state=emptyState(); state.syncDirty=true;
     globalThis.calls=[]; renderAttendance=()=>{}; renderAll=()=>{}; showToast=()=>{};
     getSyncConfig=()=>({url:'https://script.google.com/macros/s/test/exec',key:'x'});
     jsonpPull=async(config,date)=>{ globalThis.calls.push(date); return {ok:true,date,sourceSpreadsheetId:SOURCE_SPREADSHEET_ID,rosterSource:'2027-main-sheet',attendanceMemberIds:[],members:[],groups:[],attendance:[],attendanceDateAvailable:true}; };
-    mergeRemoteData=()=>{}; saveState=()=>{}; syncBusy=busy; dateChangeBusy=false; queuedDateLoad='';
-    globalThis.isQueued=()=>queuedDateLoad;
+    mergeRemoteData=()=>{}; saveState=()=>{}; syncBusy=busy; dateChangeBusy=false;
   }
 };})();`,navigation);
 (async()=>{
@@ -323,11 +329,12 @@ globalThis.navigation = {
   assert.equal(february.filter(cell=>cell?.selectable).length,4);
   n.setup(true); await n.change('2027-01-10');
   assert.equal(n.date(),'2027-01-10');
-  assert.equal(navigation.isQueued(),'2027-01-10');
-  assert.deepEqual(Array.from(navigation.calls),[]);
+  assert.deepEqual(Array.from(navigation.calls),['2027-01-10']);
   n.setup(false); await n.change('2027-01-17');
   assert.deepEqual(Array.from(navigation.calls),['2027-01-17']);
   assert.equal(n.date(),'2027-01-17');
   await n.change('2026-12-27'); assert.equal(n.date(),'2027-01-17');
+  n.staleSetup(); assert.equal(await n.sync({quiet:true}),false);
+  assert.deepEqual(Array.from(navigation.merged),[]); // stale pull for the previous date is discarded
   console.log('PASS: weekly date list, immediate navigation during sync, year boundaries');
 })().catch(error=>{console.error(error);process.exitCode=1;});

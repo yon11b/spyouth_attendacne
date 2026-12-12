@@ -1,5 +1,5 @@
 /**
- * Version: v17 (2026-12-12, member change audit log)
+ * Version: v24 (2026-12-13, provide group leader names to the app)
  * Attendance cells store O for member attendance and △ for nonmember attendance.
  * Unchanged roster and group payloads skip full-sheet synchronization work.
  * Guest history migration and conditional formatting are skipped when already current.
@@ -24,29 +24,16 @@ const VALID_STATUSES = ['', 'present', 'late', 'absent'];
 
 function setupAttendanceSheets() {
   const ss = sourceSpreadsheet_();
-  Object.values(SHEETS).forEach(def => {
-    const sheet = ss.getSheetByName(def.name) || ss.insertSheet(def.name);
-    sheet.getRange(1, 1, 1, def.headers.length).setValues([def.headers]);
-    sheet.setFrozenRows(1);
-    sheet.getRange(1, 1, 1, def.headers.length).setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
-    sheet.autoResizeColumns(1, def.headers.length);
-  });
-  const members = ss.getSheetByName(SHEETS.members.name);
-  const tagRule = SpreadsheetApp.newDataValidation().requireValueInList(VALID_TAGS, true).setAllowInvalid(false).build();
-  const activeRule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
-  members.getRange(2, 3, Math.max(1, members.getMaxRows() - 1), 1).setDataValidation(tagRule);
-  members.getRange(2, 5, Math.max(1, members.getMaxRows() - 1), 1).setDataValidation(activeRule);
-  members.getRange(2, 7, Math.max(1, members.getMaxRows() - 1), 1).setDataValidation(SpreadsheetApp.newDataValidation().requireCheckbox().build());
-
-  const attendance = ss.getSheetByName(SHEETS.attendance.name);
-  const statusRule = SpreadsheetApp.newDataValidation().requireValueInList(VALID_STATUSES, true).setAllowInvalid(false).build();
-  const checkRule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
-  attendance.getRange(2, 4, Math.max(1, attendance.getMaxRows() - 1), 1).setDataValidation(statusRule);
-  attendance.getRange(2, 5, Math.max(1, attendance.getMaxRows() - 1), 1).setDataValidation(checkRule);
+  const definition = SHEETS.groups;
+  const sheet = ss.getSheetByName(definition.name) || ss.insertSheet(definition.name);
+  sheet.getRange(1, 1, 1, definition.headers.length).setValues([definition.headers]);
+  sheet.setFrozenRows(1);
+  sheet.getRange(1, 1, 1, definition.headers.length).setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
+  sheet.autoResizeColumns(1, definition.headers.length);
 
   const properties = PropertiesService.getScriptProperties();
   if (!properties.getProperty('ACCESS_KEY')) throw new Error('Apps Script 프로젝트 설정에서 ACCESS_KEY 스크립트 속성을 먼저 추가하세요.');
-  return '완료: Members, Groups, Attendance 시트와 입력 규칙을 준비했습니다.';
+  return '완료: Groups 시트를 준비했습니다. Members와 Attendance 시트는 생성하지 않습니다.';
 }
 
 function doGet(e) {
@@ -190,18 +177,35 @@ function pull_(date, requestedEventIds = []) {
     attendanceDateAvailable: Boolean(matrixDateColumn_(mainSheet, date)),
     supportsNonmemberAttendance: true, supportsDateOnlyAttendance: true,
     attendanceMemberIds: roster.map(member => member.id), members: visibleMembers, groups, attendance,
+    groupLeaders: readGroupLeaders_(ss),
     memberChangeEventIds: readMemberChangeEventIds_(ss, requestedEventIds), serverTime: new Date().toISOString() };
+}
+
+function readGroupLeaders_(ss) {
+  const sheet = ss.getSheetByName(GROUP_ROSTER_SHEET);
+  if (!sheet || sheet.getLastRow() < 3) return {};
+  const rows = sheet.getRange(3, 12, Math.min(9, sheet.getLastRow() - 2), 2).getDisplayValues();
+  const leaders = {};
+  rows.forEach(([groupName, leaderName]) => {
+    const group = String(groupName || '').trim();
+    const leader = cleanName_(leaderName);
+    if (group && leader) leaders[group] = leader;
+  });
+  return leaders;
 }
 
 function appendMemberChangeLogs_(ss, events) {
   if (!Array.isArray(events) || !events.length) return;
   const sheetName = 'MemberChangeLog';
-  const headers = ['eventId', '기록 시각', '변경 유형', '이름', '회원 ID', '변경 전', '변경 후', '삭제 사유'];
+  const headers = ['eventId', '기록 시각', '변경 유형', '이름', '회원 ID', '변경 전', '변경 후', '제적 사유', '비고'];
   const sheet = ss.getSheetByName(sheetName) || ss.insertSheet(sheetName);
   if (sheet.getLastRow() === 0) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
     sheet.setFrozenRows(1);
     sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
+  } else if (sheet.getRange(1, headers.length).getDisplayValue() !== headers[headers.length - 1]) {
+    sheet.getRange(1, headers.length).setValue(headers[headers.length - 1]);
+    sheet.getRange(1, headers.length).setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
   }
   const lastRow = sheet.getLastRow();
   const existing = new Set(lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, 1).getDisplayValues().flat() : []);
@@ -209,14 +213,15 @@ function appendMemberChangeLogs_(ss, events) {
   events.forEach(event => {
     if (!event || !/^[A-Za-z0-9-]{8,80}$/.test(String(event.eventId || '')) || existing.has(event.eventId)) return;
     const type = event.type === 'created' ? '신규 등록'
-      : event.type === 'deleted' ? '삭제'
+      : event.type === 'deleted' ? '제적'
       : event.type === 'membership_changed' ? '회원 상태 변경' : '';
     if (!type) return;
     rows.push([String(event.eventId), event.createdAt || new Date().toISOString(), type,
       cleanName_(event.name), String(event.memberId || ''),
       event.fromMember == null ? '' : (event.fromMember ? '회원' : '비회원'),
       event.toMember == null ? '' : (event.toMember ? '회원' : '비회원'),
-      event.type === 'deleted' ? String(event.reason || '') : '']);
+      event.type === 'deleted' ? String(event.reason || '') : '',
+      event.type === 'deleted' ? String(event.note || '') : '']);
     existing.add(event.eventId);
   });
   if (rows.length) sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
@@ -276,8 +281,6 @@ function syncMembers_(incoming) {
   const removals = removalItems
     .map(item => members.get(item.id)).filter(Boolean).sort((a, b) => b.matrixRow - a.matrixRow);
   removals.forEach(member => {
-    const groupSheet = ss.getSheetByName(GROUP_ROSTER_SHEET);
-    if (groupSheet) syncGroupRoster_(groupSheet, member, '', false);
     const typeSheet = ss.getSheetByName('AttendanceTypes');
     if (typeSheet && member.matrixRow <= typeSheet.getLastRow()) typeSheet.deleteRow(member.matrixRow);
     sheet.deleteRow(member.matrixRow);
@@ -290,7 +293,7 @@ function syncMembers_(incoming) {
   (incoming || []).forEach(item => {
     if (!item || item.active === false) return;
     let member = members.get(item.id);
-    if (!member && item.isMember === true) {
+    if (!member && item.profileChanged === true) {
       member = appendMatrixMember_(sheet, item);
       if (member) members.set(member.id, member);
     }
@@ -300,12 +303,13 @@ function syncMembers_(incoming) {
       if (!clean || clean.startsWith('=')) throw new Error('올바른 이름을 입력해 주세요.');
       const tag = normalizeTag_(item.tag);
       const fullName = clean + (tag === MEMBER_TAG ? '' : '(' + tag + ')');
-      const identity = nameKey_(fullName) + '|' + member.peerGroup;
-      if ([...members.values()].some(other => other.id !== member.id && cleanName_(other.name) === clean && other.peerGroup === member.peerGroup)
+      const peerGroup = /^\d{1,2}$/.test(String(item.peerGroup || '')) ? String(item.peerGroup).padStart(2, '0') : String(item.peerGroup || '').trim();
+      const identity = nameKey_(fullName) + '|' + peerGroup;
+      if ([...members.values()].some(other => other.id !== member.id && cleanName_(other.name) === clean && other.peerGroup === peerGroup)
           || profiles.some(other => other.identity === identity && other.member.id !== member.id)) {
         throw new Error('같은 또래에 동일한 이름이 이미 있어요.');
       }
-      profiles.push({member, fullName, identity, tag});
+      profiles.push({member, fullName, identity, tag, peerGroup});
       if (fullName !== member.name) needsGuestMigration = true;
     }
     if (typeof item.isMember === 'boolean' && item.isMember !== member.isMember) {
@@ -317,22 +321,32 @@ function syncMembers_(incoming) {
     const group = groups.find(group => group.active !== false && group.id === item.groupId);
     if (item.groupId && !group) return;
     const name = group?.name || '';
-    if (name === member.groupName) return;
-    if (!updates.has(name)) updates.set(name, []);
-    updates.get(name).push('G' + member.matrixRow);
+    if (name !== member.groupName) {
+      if (!updates.has(name)) updates.set(name, []);
+      updates.get(name).push('G' + member.matrixRow);
+    }
   });
   updates.forEach((cells, name) => sheet.getRangeList(cells).setValue(name));
   membershipUpdates.forEach((cells, label) => sheet.getRangeList(cells).setValue(label));
-  profiles.forEach(({member, fullName, identity, tag}) => {
+  profiles.forEach(({member, fullName, identity, tag, peerGroup}) => {
     // Keep attendance and pending edits attached to the same person after a rename.
+    const oldIdentity = nameKey_(member.name) + '|' + member.peerGroup;
+    const oldPropertyKey = 'MEMBER_ID_' + encodeURIComponent(oldIdentity);
+    if (oldIdentity !== identity) PropertiesService.getScriptProperties().deleteProperty(oldPropertyKey);
     PropertiesService.getScriptProperties().setProperties({
       ['MEMBER_ID_' + encodeURIComponent(identity)]: member.id,
       ['MEMBER_TAG_' + encodeURIComponent(identity)]: tag
     });
+    if (peerGroup !== member.peerGroup) {
+      sheet.getRange('B' + member.matrixRow).setValue(peerGroup).setNumberFormat('@');
+      member.peerGroup = peerGroup;
+    }
     if (fullName !== member.name) {
       sheet.getRangeList(['C' + member.matrixRow]).setValue(fullName);
       renameGroupLeader_(ss, member, fullName);
     }
+    member.name = fullName;
+    member.tag = tag;
   });
   if (needsGuestMigration) {
     const sentById = new Map((incoming || []).filter(item => item && item.id).map(item => [item.id, item]));
@@ -418,55 +432,6 @@ function syncGroups_(incoming) {
       && iso_(row.updatedAt) === iso_(old.updatedAt);
   });
   if (!unchanged) writeRows_(sheet, SHEETS.groups.headers, nextRows.map(row => [row.id, row.name, row.active, row.updatedAt]));
-}
-
-function groupBlocks_(values) {
-  const headers = [];
-  values.forEach((row, index) => {
-    for (let column = 0; column < row.length - 1; column += 2) {
-      const name = String(row[column] || '').trim();
-      if (/^(?:[1-8]구역|새가족구역)$/.test(name)) headers.push({ name, row: index + 1, column: column + 1 });
-    }
-  });
-  return headers.map(header => ({ ...header,
-    endRow: Math.min(...headers.filter(other => other.row > header.row).map(other => other.row), values.length + 2)
-  }));
-}
-
-function syncGroupRoster_(sheet, member, groupName, isMember) {
-  const values = sheet.getDataRange().getDisplayValues();
-  const blocks = groupBlocks_(values);
-  const target = isMember && groupName ? blocks.find(block => block.name === groupName) : null;
-  if (isMember && groupName && !target) throw new Error('구역편성표에 해당 구역이 없어요: ' + groupName);
-  const normalizeName = value => cleanName_(value).replace(/[AB]$/, '');
-  const matches = [];
-  blocks.forEach(block => {
-    for (let row = block.row + 1; row < block.endRow; row++) {
-      const cells = values[row - 1] || [];
-      const peer = String(cells[block.column - 1] || '').padStart(2, '0');
-      if (peer === member.peerGroup && normalizeName(cells[block.column]) === normalizeName(member.name)) {
-        matches.push({ row, column: block.column, group: block.name });
-      }
-    }
-  });
-  const keep = target && matches.find(match => match.group === target.name);
-  matches.filter(match => match !== keep).forEach(match => sheet.getRange(match.row, match.column, 1, 2).clearContent());
-  if (!target || keep) return;
-  let destination = 0;
-  for (let row = target.row + 1; row < target.endRow; row++) {
-    const cells = values[row - 1] || [];
-    if (!cells[target.column - 1] && !cells[target.column]) { destination = row; break; }
-  }
-  if (!destination) {
-    destination = target.endRow;
-    sheet.insertRowBefore(destination);
-  } else if (destination > sheet.getMaxRows()) {
-    sheet.insertRowsAfter(sheet.getMaxRows(), destination - sheet.getMaxRows());
-  }
-  sheet.getRange(target.row + 1, target.column, 1, 2)
-    .copyTo(sheet.getRange(destination, target.column, 1, 2), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
-  sheet.getRange(destination, target.column).setNumberFormat('@');
-  sheet.getRange(destination, target.column, 1, 2).setValues([[member.peerGroup, nameKey_(member.name)]]);
 }
 
 function syncAttendance_(date, incoming) {
