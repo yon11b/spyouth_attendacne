@@ -62,6 +62,7 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 
 .summary-card { padding: 20px; border-radius: 22px; color: #fff; background: linear-gradient(135deg, #7065e8, #5145c6); box-shadow: 0 12px 24px rgba(81, 69, 198, .2); }
 .summary-top, .summary-bottom { display: flex; align-items: center; justify-content: space-between; }
+.summary-bottom { justify-content: flex-end; }
 .summary-label { color: rgba(255,255,255,.78); font-size: 12px; }
 .summary-count { margin-top: 5px; display: flex; align-items: baseline; gap: 5px; }
 .summary-count b { font-size: 39px; line-height: 1; letter-spacing: -.06em; }
@@ -88,7 +89,12 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 .member-row { min-height: 68px; display: flex; align-items: center; gap: 12px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: 0 2px 8px rgba(36,39,68,.025); }
 .member-avatar { width: 42px; height: 42px; flex: 0 0 42px; display: grid; place-items: center; border-radius: 14px; color: var(--primary-dark); background: var(--primary-soft); font-size: 16px; font-weight: 750; }
 .member-info { min-width: 0; flex: 1; }
-.member-info b, .member-info strong { display: block; overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.member-name-line { min-width: 0; display: flex; align-items: center; gap: 6px; }
+  .member-name-line b { min-width: 0; flex: 0 1 auto; }
+  .membership-badge { flex: 0 0 auto; padding: 2px 6px; border-radius: 999px; font-size: 9px; font-weight: 700; line-height: 1.35; }
+  .membership-badge.member { color: #16865e; background: #eaf9f2; }
+  .membership-badge.nonmember { color: #c44e5b; background: #fff0f1; }
+  .member-info b, .member-info strong { display: block; overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
 .member-info small, .member-meta { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
 .attendance-toggle { min-width: 72px; min-height: 36px; padding: 0 11px; border: 1px solid var(--line); border-radius: 11px; color: #74788a; background: #fafaff; font-size: 12px; font-weight: 700; }
 .attendance-toggle.present, .member-row.present .attendance-toggle { border-color: #c7efdf; color: #16865e; background: #eaf9f2; }
@@ -161,10 +167,19 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 .sheet-dialog { width: min(calc(100% - 24px), 500px); max-height: min(88vh, 760px); padding: 0; overflow: auto; border: 0; border-radius: 24px; color: var(--ink); background: var(--bg); box-shadow: 0 24px 80px rgba(25,27,48,.24); }
 .sheet-dialog::backdrop { background: rgba(20,22,39,.46); backdrop-filter: blur(3px); }
 .sheet-dialog.attendance-calendar { padding: 13px 20px 22px; }
-.sheet-dialog.guest-attendance-dialog { padding: 13px 16px 22px; }
-.guest-add-form { display: flex; gap: 8px; margin: 12px 0; }
-.guest-add-form input { flex: 1; min-width: 0; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; }
-.guest-present-count { margin: 10px 0 0; font-size: 12px; color: rgba(255,255,255,.85); }
+.sheet-dialog.guest-attendance-dialog[open] { display: flex; height: min(88vh, 760px); flex-direction: column; padding: 13px 16px 16px; overflow: hidden; }
+.guest-dialog-header { flex: 0 0 auto; }
+.guest-dialog-header .dialog-grabber { margin-bottom: 17px; }
+.guest-dialog-header .dialog-title { margin-bottom: 12px; }
+.guest-dialog-header .dialog-help { margin: 0 0 6px; }
+.guest-dialog-header input#guestSearch { flex: 0 0 auto; }
+.guest-dialog-roster { min-height: 0; flex: 1 1 auto; margin-top: 12px; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.guest-dialog-roster .member-list { margin-top: 0; }
+.guest-register-button { display: block; margin-top: 8px; padding: 0; color: var(--primary); }
+.attendance-kind-button { padding: 0; border: 0; color: inherit; background: transparent; font: inherit; cursor: pointer; }
+  .attendance-kind-button.selected { color: #fff; font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
+  .attendance-kind-button:disabled { opacity: .7; cursor: default; }
+  .guest-present-count { margin: 10px 0 0; font-size: 12px; color: rgba(255,255,255,.85); }
 .sheet-dialog form { padding: 13px 20px 22px; }
 .dialog-grabber { width: 39px; height: 4px; margin: 0 auto 17px; border-radius: 99px; background: #d7d8e1; }
 .dialog-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }

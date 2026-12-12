@@ -12,19 +12,55 @@ const rows = [
 ];
 let reads = 0;
 const writes = [];
+const archiveData=[];
+const matrixValues=new Map([['4:14',true]]);
+const formulaValues=new Map();
+const archiveSheetStub={
+ getLastRow:()=>archiveData.length+1,
+ setFrozenRows:()=>{},
+ getRange:(r,c,h,w)=>({
+  getDisplayValues:()=>r===1?[['date','memberId','name','status','updatedAt']]:archiveData.slice(r-2,r-2+h).map(row=>row.slice(c-1,c-1+w).map(String)),
+  getValues:()=>r===1?[['date','memberId','name','status','updatedAt']]:archiveData.slice(r-2,r-2+h).map(row=>row.slice(c-1,c-1+w)),
+  setValues:values=>values.forEach((value,index)=>{archiveData[r-2+index]=value;}),
+ })
+};
+const typeData=[];
+const typeWrites=[];
+const typeValuesByCell=new Map();
+const columnIndex=cell=>{const match=cell.match(/^([A-Z]+)(\d+)$/);let column=0;for(const ch of match[1])column=column*26+ch.charCodeAt(0)-64;return {row:Number(match[2]),column};};
+const typesSheetStub={
+ getMaxRows:()=>1000,getMaxColumns:()=>26,isSheetHidden:()=>true,hideSheet:()=>{},
+ insertRowsAfter:()=>{},insertColumnsAfter:()=>{},
+ getRange:(r,c,h,w)=>({getValue:()=>typeValuesByCell.get(`${r}:${c}`)||'',getValues:()=>Array.from({length:h},(_,ri)=>Array.from({length:w},(_,ci)=>typeValuesByCell.get(`${r+ri}:${c+ci}`)||'')),setValue:value=>{typeValuesByCell.set(`${r}:${c}`,value);},clearContent:()=>{typeValuesByCell.delete(`${r}:${c}`);}}),
+ getRangeList:cells=>({setValue:value=>{const list=Array.from(cells);typeWrites.push({cells:list,value});list.forEach(cell=>{const pos=columnIndex(cell);typeValuesByCell.set(`${pos.row}:${pos.column}`,value);});},clearContent:()=>{const list=Array.from(cells);typeWrites.push({cells:list,value:''});list.forEach(cell=>{const pos=columnIndex(cell);typeValuesByCell.delete(`${pos.row}:${pos.column}`);});}})
+};
 const sheet = {
- getLastRow:()=>rows.length+3, getLastColumn:()=>15,
+ getLastRow:()=>rows.length+3, getLastColumn:()=>15,getMaxRows:()=>rows.length+3,getMaxColumns:()=>15,
+ getConditionalFormatRules:()=>[],setConditionalFormatRules:()=>{},
+ getParent:()=>ss,
+ insertRowBefore:r=>rows.splice(r-4,0,['','','','','','']),
  getRange:(r,c,h,w)=>({getDisplayValues:()=>{
   if(r===1)return [[...Array(13).fill(''),'1\uC6D4','']];
   if(r===2)return [[...Array(13).fill(''),'3','10']];
-  assert.equal(c,2);assert.equal(w,6);return rows;
- },getValues:()=>{reads++;return rows.map((_,i)=>[i===0]);}}),
+  if(c===2&&w===6)return rows;
+  if(c===4&&w===1)return rows.map(row=>[row[2]]);
+  throw new Error(`unexpected display range ${r}:${c}:${h}:${w}`);
+ },getValues:()=>{
+  if(c>=13){reads++;return Array.from({length:h},(_,ri)=>Array.from({length:w},(_,ci)=>matrixValues.get(`${r+ri}:${c+ci}`)||false));}
+  return Array.from({length:h},(_,ri)=>Array.from({length:w},(_,ci)=>typeValuesByCell.get(`${r+ri}:${c+ci}`)||''));
+ },
+  getFormulas:()=>Array.from({length:h},(_,ri)=>Array.from({length:w},(_,ci)=>formulaValues.get(`${r+ri}:${c+ci}`)||'')),
+  setFormulas:values=>values.forEach((line,ri)=>line.forEach((value,ci)=>formulaValues.set(`${r+ri}:${c+ci}`,value))),
+  setValues:values=>{if(c>=13)values.forEach((line,ri)=>line.forEach((value,ci)=>matrixValues.set(`${r+ri}:${c+ci}`,value)));else rows[r-4]=values[0];},setNumberFormat:()=>{},setValue:value=>{if(c>=13)matrixValues.set(`${r}:${c}`,value);else rows[r-4][c-2]=value;},removeCheckboxes:()=>{},
+  copyTo:()=>{}
+ }),
  isRowHiddenByUser:r=>r===6, isRowHiddenByFilter:r=>r===7,
- getRangeList:cells=>({setValue:value=>writes.push({cells:Array.from(cells),value})}),
+ getRangeList:cells=>({setValue:value=>{const list=Array.from(cells);writes.push({cells:list,value});list.forEach(cell=>{const pos=columnIndex(cell);matrixValues.set(`${pos.row}:${pos.column}`,value);});}}),
 };
-const ss={getSheetByName:name=>name.startsWith('2027')?sheet:null};
-backend.SpreadsheetApp={openById:id=>{assert.equal(id,sourceId);return ss;}};
-backend.PropertiesService={getScriptProperties:()=>({getProperties:()=>({}),setProperties:()=>{}})};
+const ss={getSheetByName:name=>name==='GuestAttendance'?archiveSheetStub:name==='AttendanceTypes'?typesSheetStub:name.startsWith('2027')?sheet:null,insertSheet:name=>name==='AttendanceTypes'?typesSheetStub:archiveSheetStub};
+backend.SpreadsheetApp={openById:id=>{assert.equal(id,sourceId);return ss;},BooleanCriteria:{CUSTOM_FORMULA:'CUSTOM_FORMULA'},newConditionalFormatRule:()=>({whenFormulaSatisfied(){return this;},setBackground(){return this;},setRanges(){return this;},build(){return {getBooleanCondition:()=>null};}})};
+const scriptProperties={getProperties:()=>({}),setProperties:()=>{},getProperty:()=>null,setProperty:()=>{}};
+backend.PropertiesService={getScriptProperties:()=>scriptProperties};
 backend.LockService={getScriptLock:()=>({waitLock(){},releaseLock(){}})};
 const result=backend.pull_('2027-01-03');
 assert.equal(result.members.length,5);
@@ -35,7 +71,15 @@ assert.equal(result.members.find(m=>m.name==='Filtered').hidden,false);
 assert.equal(result.members.find(m=>m.name==='Hidden').hidden,true);
 assert.ok(result.attendanceMemberIds.includes(result.members.find(m=>m.name==='Filtered').id));
 assert.equal(result.attendance[0].status,'present');
-assert.equal(reads,1);
+assert.equal(matrixValues.get('4:14'),'O');
+assert.ok(formulaValues.get('4:9').includes('"O"') && formulaValues.get('4:9').includes('\u25B3'));
+matrixValues.set('5:14',true);
+typeValuesByCell.set('5:14','guest');
+backend.ensureSymbolAttendance_(ss,sheet);
+assert.equal(matrixValues.get('5:14'),'\u25B3');
+matrixValues.delete('5:14');
+typeValuesByCell.delete('5:14');
+assert.equal(reads,3);
 assert.equal(result.sourceSpreadsheetId,sourceId);
 assert.equal(backend.matrixDateColumn_(sheet,'2026-01-03'),0);
 assert.equal(backend.matrixDateColumn_(sheet,'2027-01-10'),15);
@@ -44,15 +88,47 @@ assert.equal(backend.matrixDateColumn_(movedDateSheet,'2027-01-03'),13);
 assert.equal(backend.matrixDateColumn_(movedDateSheet,'2027-01-10'),14);
 assert.equal(backend.matrixDateColumn_(movedDateSheet,'2027-02-07'),15);
 assert.equal(backend.pull_('2027-01-04').attendanceDateAvailable,false);
+const countFormulas=new Map();
+const countSheet={getLastRow:()=>6,getRange:(r,c,h,w)=>({
+  getFormulas:()=>Array.from({length:h},(_,ri)=>Array.from({length:w},(_,ci)=>countFormulas.get(`${r+ri}:${c+ci}`)||'')),
+  setFormulas:values=>values.forEach((line,ri)=>line.forEach((value,ci)=>countFormulas.set(`${r+ri}:${c+ci}`,value))),
+  getDisplayValues:()=>r===1&&c===11?Array.from({length:h},(_,ri)=>[ri===5?'전체 출석':'']):Array.from({length:h},()=>[''])
+})};
+backend.ensureAttendanceCountFormulas_(countSheet,[{row:4},{row:5}],64);
+assert.equal(countFormulas.get('4:9'),'=COUNTIF(M4:BL4,"O")+COUNTIF(M4:BL4,"\u25B3")');
+assert.equal(countFormulas.get('6:13'),'=COUNTIF(M4:M5,"O")+COUNTIF(M4:M5,"\u25B3")');
 backend.syncAttendance_('2027-01-03',result.members.filter(m=>m.isMember).map(m=>({memberId:m.id,status:'present'})));
-assert.deepEqual(writes,[{cells:['N4','N7'],value:true}]);
+assert.deepEqual(writes,[{cells:['N4','N7'],value:'O'}]);
 const guest = result.members.find(m=>!m.isMember);
 writes.length=0;
 backend.syncAttendance_('2027-01-03',[{memberId:guest.id,status:'present'}]);
-assert.deepEqual(writes,[{cells:['N5'],value:true}]);
+assert.deepEqual(writes,[{cells:['N5'],value:'\u25B3'}]);
 writes.length=0;
 backend.syncAttendance_('2027-01-03',[{memberId:guest.id,status:''}]);
-assert.deepEqual(writes,[{cells:['N5'],value:false}]);
+assert.deepEqual(writes,[{cells:['N5'],value:''}]);
+typeWrites.length=0;
+const sheetMember=result.members.find(m=>m.isMember);
+const oldMembershipLabel=rows[0][2];
+matrixValues.delete('4:14');
+backend.syncAttendance_('2027-01-03',[{memberId:sheetMember.id,status:'present',guest:{name:sheetMember.name,isMember:false}}]);
+assert.ok(writes.some(write=>write.value==='\u25B3'&&write.cells.includes('N4')));
+assert.equal(rows[0][2],'\uBE44\uD68C');
+rows[0][2]=oldMembershipLabel;
+typeWrites.length=0;
+ writes.length=0;
+backend.syncAttendance_('2027-01-03',[{memberId:sheetMember.id,status:'present'}]);
+assert.ok(writes.some(write=>write.value==='\u25B3'&&write.cells.includes('N4')));
+assert.equal(matrixValues.get('4:14'),'\u25B3');
+archiveData.length=0;
+archiveData.push(['2027-01-03',sheetMember.id,sheetMember.name,'present','2027-01-03T02:00:00.000Z']);
+matrixValues.set('4:14','O');
+typeWrites.length=0;
+ writes.length=0;
+backend.syncAttendance_('2027-01-03',[{memberId:sheetMember.id,status:'present'}]);
+assert.ok(writes.some(write=>write.value==='O'&&write.cells.includes('N4')));
+assert.equal(matrixValues.get('4:14'),'O');
+assert.equal(archiveData[0][3],'');
+console.log('PASS: stored O/triangle symbols remain stable across membership changes');
 const originalGetRange=sheet.getRange;
 sheet.getRange=(r,c,h,w)=>r===4&&c===14?{getValues:()=>rows.map((_,i)=>[i===0||i===1])}:originalGetRange(r,c,h,w);
 const guestResult=backend.pull_('2027-01-03');
@@ -65,7 +141,7 @@ sheet.getRange=originalGetRange;
 const keys=[];
 const app=vm.createContext({ATTENDANCE_CONFIG:{spreadsheetId:sourceId},localStorage:{getItem:key=>{keys.push(key);return null;}},console});
 const source=fs.readFileSync('app.js','utf8');
-vm.runInContext(source.slice(0,source.lastIndexOf('  ensureSyncUI();'))+'\nglobalThis.test={mergeRemoteData,attendanceMembers,attendanceSyncMembers,nameStatus,profileName,normalizeMember,get:()=>state,set:v=>{state=v;}};})();',app);
+vm.runInContext(source.slice(0,source.lastIndexOf('  ensureSyncUI();'))+'\nglobalThis.test={mergeRemoteData,attendanceMembers,attendanceSyncMembers,nameStatus,profileName,normalizeMember,stableMemberId,get:()=>state,set:v=>{state=v;}};})();',app);
 assert.deepEqual(keys,['attendance-app-2027-v1']);
 const t=app.test;
 t.set({members:[],groups:[],attendance:{}});
@@ -76,6 +152,13 @@ assert.equal(t.attendanceSyncMembers('2027-01-10').some(m=>m.id===guest.id),fals
 t.get().attendance['2027-01-03'][guest.id]={status:''};
 assert.equal(t.attendanceMembers().some(m=>m.id===guest.id),false);
 assert.equal(t.attendanceSyncMembers('2027-01-03').some(m=>m.id===guest.id),true);
+const newGuest={id:t.stableMemberId({name:'NewGuest',peerGroup:''}),name:'NewGuest',tag:'기타',isMember:false,active:true,peerGroup:'',guest:true};
+t.set({members:[newGuest],pendingGuestIds:[newGuest.id],groups:[],attendance:{'2027-01-03':{[newGuest.id]:{status:'present'}}},syncDirty:true});
+t.mergeRemoteData(result,'2027-01-03',false);
+assert.equal(t.get().members.some(member=>member.id===newGuest.id),true);
+assert.equal(t.attendanceMembers().some(member=>member.id===newGuest.id),true);
+assert.equal(t.stableMemberId({...newGuest,isMember:true}),newGuest.id);
+console.log('PASS: newly added guests survive the pre-upload pull and retain identity when becoming members');
 t.mergeRemoteData(result,'2027-01-03');
 assert.equal(t.attendanceMembers().some(m=>m.id===guest.id),false);
 console.log('PASS: guest attendance writes/cancellation, unchanged membership, date isolation, pull and upload handling');
@@ -124,6 +207,51 @@ const placeholder = backend.matrixRoster_({}, [], [{name:'Placeholder',peerGroup
 assert.equal(placeholder.groupId, '');
 assert.equal(placeholder.groupName, '');
 
+// Unregistered guests are stored by date and identity outside the attendance matrix.
+const archiveRows=[];
+const archiveSheet={
+ getLastRow:()=>archiveRows.length+1,
+ getRange:(r,c,h,w)=>({
+  getDisplayValues:()=>r===1?[['date','memberId','name','status','updatedAt']]:archiveRows.slice(r-2,r-2+h).map(row=>row.slice(c-1,c-1+w).map(String)),
+  getValues:()=>r===1?[['date','memberId','name','status','updatedAt']]:archiveRows.slice(r-2,r-2+h).map(row=>row.slice(c-1,c-1+w)),
+  setValues:values=>{values.forEach((value,index)=>{archiveRows[r-2+index]=value;});}
+ })
+};
+backend.SpreadsheetApp={CopyPasteType:{PASTE_FORMAT:1,PASTE_DATA_VALIDATION:2},openById:()=>({getSheetByName:name=>name==='GuestAttendance'?archiveSheet:name==='AttendanceTypes'?typesSheetStub:name.startsWith('2027')?sheet:null,insertSheet:()=>typesSheetStub})};
+backend.PropertiesService={getScriptProperties:()=>({getProperty:()=> '1',setProperty:()=>{},getProperties:()=>({}),setProperties:()=>{}})};
+const unregisteredId='2027-ArchiveGuest%7C';
+backend.syncAttendance_('2027-01-03',[{memberId:unregisteredId,status:'present',updatedAt:'2027-01-03T02:00:00.000Z',guest:{name:'ArchiveGuest',isMember:false}}]);
+assert.equal(archiveRows.length,1);
+assert.deepEqual(Array.from(archiveRows[0].slice(0,4)),['2027-01-03',unregisteredId,'ArchiveGuest','present']);
+backend.syncAttendance_('2027-01-03',[{memberId:unregisteredId,status:'',updatedAt:'2027-01-03T03:00:00.000Z',guest:{name:'ArchiveGuest',isMember:false}}]);
+assert.equal(archiveRows.length,1);
+assert.equal(archiveRows[0][3],'');
+backend.syncAttendance_('2027-01-03',[{memberId:unregisteredId,status:'present',updatedAt:'2027-01-03T04:00:00.000Z',guest:{name:'ArchiveGuest',isMember:false}}]);
+const convertedRow=rows.find(row=>row[1]==='ArchiveGuest');
+assert.ok(convertedRow);
+assert.equal(convertedRow[2],'\uBE44\uD68C');
+const addedGuestPull=backend.pull_('2027-01-03');
+const addedGuest=addedGuestPull.members.find(member=>member.id===unregisteredId);
+assert.equal(addedGuest?.isMember,false);
+assert.equal(addedGuestPull.attendanceMemberIds.includes(unregisteredId),false);
+assert.equal(addedGuestPull.attendance.find(item=>item.memberId===unregisteredId)?.status,'present');
+convertedRow[2]=memberLabel;
+const convertedPull=backend.pull_('2027-01-03');
+const converted=convertedPull.members.find(member=>member.name==='ArchiveGuest');
+assert.ok(converted?.isMember);
+assert.equal(convertedPull.attendance.find(item=>item.memberId===converted.id)?.status,'present');
+console.log('PASS: guest records are date-keyed and historical presence follows the person into membership');
+
+// A stale guest archive must not recolor a cell already classified as member attendance.
+archiveData.length=0;
+archiveData.push(['2027-01-03','member-id','Member','present','2027-01-03T02:00:00.000Z']);
+archiveData.push(['2027-01-03','guest-id','Nonmember','present','2027-01-03T02:00:00.000Z']);
+typeValuesByCell.set('4:14','member');
+typeValuesByCell.delete('5:14');
+backend.migrateGuestAttendance_(ss,[{id:'member-id',name:'Member',isMember:false}]);
+assert.equal(matrixValues.get('4:14'),'O');
+console.log('PASS: membership changes preserve explicit historical attendance marks');
+
 // Profile edits survive the initial pull and are stored without changing person IDs.
 t.set({members:[{...m,name:'Renamed',tag:'군복무'}],pendingMemberIds:[m.id],groups:[],attendance:{},syncDirty:true});
 t.mergeRemoteData(result,'2027-01-03');
@@ -139,7 +267,7 @@ const profileSheet = {
  getRangeList:cells=>({setValue:value=>cells.forEach(cell=>{profileRows[0][{C:1,D:2,G:5}[cell[0]]]=value;})})
 };
 const leaderSheet = {getDataRange:()=>({getDisplayValues:()=>leaderRows}),getRange:(r,c)=>({setValue:v=>{leaderRows[r-1][c-1]=v;}})};
-backend.SpreadsheetApp = {openById:()=>({getSheetByName:name=>name==='2027청년부 모임'?profileSheet:name==='2027구역편성'?leaderSheet:null})};
+backend.SpreadsheetApp = {openById:()=>({getSheetByName:name=>name==='2027청년회 모임'?profileSheet:name==='2027구역편성'?leaderSheet:null})};
 const original = backend.matrixRoster_(profileSheet,[])[0];
 backend.syncMembers_([{...original,name:'Renamed',tag:'군복무',profileChanged:true}]);
 assert.equal(profileRows[0][1],'Renamed(군복무)');
@@ -168,15 +296,18 @@ assert.equal(t.profileName('테스트청년(군복무)','유학'),'테스트청�
 assert.equal(t.normalizeMember({name:'테스트청년\n(군복무)',tag:'군복무'}).name,'테스트청년(군복무)');
 console.log('PASS: automatic name classification and annotation removal/replacement');
 
-// Date navigation saves the previous day before loading the next one.
+// Date navigation is immediate and queues a read while a sync is in progress.
 const navigation = vm.createContext({localStorage:{getItem:()=>null},console,clearTimeout,document:{querySelector:()=>({value:''})}});
 vm.runInContext(source.slice(0,source.lastIndexOf('  ensureSyncUI();')) + `
 globalThis.navigation = {
   dates: meetingDates, cells: calendarCells, change: changeAttendanceDate, date:()=>selectedDate,
-  setup:(saveWorks)=>{
+  setup:(busy)=>{
     selectedDate='2027-01-03'; state=emptyState(); state.syncDirty=true;
-    globalThis.calls=[]; renderAttendance=()=>{}; showToast=()=>{};
-    syncNow=async()=>{ globalThis.calls.push(selectedDate); if(saveWorks) state.syncDirty=false; return saveWorks; };
+    globalThis.calls=[]; renderAttendance=()=>{}; renderAll=()=>{}; showToast=()=>{};
+    getSyncConfig=()=>({url:'https://script.google.com/macros/s/test/exec',key:'x'});
+    jsonpPull=async(config,date)=>{ globalThis.calls.push(date); return {ok:true,date,sourceSpreadsheetId:SOURCE_SPREADSHEET_ID,rosterSource:'2027-main-sheet',attendanceMemberIds:[],members:[],groups:[],attendance:[],attendanceDateAvailable:true}; };
+    mergeRemoteData=()=>{}; saveState=()=>{}; syncBusy=busy; dateChangeBusy=false; queuedDateLoad='';
+    globalThis.isQueued=()=>queuedDateLoad;
   }
 };})();`,navigation);
 (async()=>{
@@ -190,11 +321,13 @@ globalThis.navigation = {
   const february = n.cells(1);
   assert.equal(february.filter(Boolean).length,28);
   assert.equal(february.filter(cell=>cell?.selectable).length,4);
-  n.setup(false); await n.change('2027-01-10');
-  assert.equal(n.date(),'2027-01-03');
   n.setup(true); await n.change('2027-01-10');
-  assert.deepEqual(Array.from(navigation.calls),['2027-01-03','2027-01-10']);
   assert.equal(n.date(),'2027-01-10');
-  await n.change('2026-12-27'); assert.equal(n.date(),'2027-01-10');
-  console.log('PASS: weekly date list, save-before-navigation, failed-save protection, year boundaries');
+  assert.equal(navigation.isQueued(),'2027-01-10');
+  assert.deepEqual(Array.from(navigation.calls),[]);
+  n.setup(false); await n.change('2027-01-17');
+  assert.deepEqual(Array.from(navigation.calls),['2027-01-17']);
+  assert.equal(n.date(),'2027-01-17');
+  await n.change('2026-12-27'); assert.equal(n.date(),'2027-01-17');
+  console.log('PASS: weekly date list, immediate navigation during sync, year boundaries');
 })().catch(error=>{console.error(error);process.exitCode=1;});

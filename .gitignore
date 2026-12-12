@@ -19,6 +19,8 @@ android/app/src/main/assets/public/
 # Dependencies and machine-specific files
 node_modules/
 .gradle-user-home/
+.gradle-home/
+.android-home/
 .gradle/
 .idea/
 **/local.properties

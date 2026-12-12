@@ -9,7 +9,7 @@
     url: LOCAL_CONFIG.syncUrl || '',
     key: LOCAL_CONFIG.syncKey || ''
   };
-  const TAGS = ['\uC77C\uBC18', '\uAD70\uBCF5\uBB34', '\uC720\uD559', '\uAE30\uD0C0'];
+  const TAGS = ['\uC77C\uBC18', '\uAD70\uBCF5\uBB34', '\uC720\uD559'];
   const MEMBER_TAG = '\uC77C\uBC18';
   const LEGACY_MEMBER_TAG = '\uD68C\uC6D0';
   const SYNC_POLL_MS = 30000;
@@ -26,13 +26,17 @@
   let selectedDate = defaultMeetingISO();
   let attendanceFilter = '\uC804\uCCB4';
   let attendanceFilterClicked = false;
+  let attendanceKindFilter = 'all';
   let memberFilter = '\uC804\uCCB4';
   let memberFilterClicked = false;
   let attendanceSort = 'name-asc';
   let toastTimer;
   let syncTimer;
   let syncBusy = false;
+  let supportsDateOnlyAttendance = false;
   let dateChangeBusy = false;
+  let queuedDateLoad = '';
+  const pendingAttendanceVerifications = new Set();
   let calendarMonth = Number(selectedDate.slice(5, 7)) - 1;
   let attendanceDirty = false;
   let lastSyncTime = null;
@@ -46,7 +50,13 @@
       const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
       if (parsed && Array.isArray(parsed.members) && Array.isArray(parsed.groups)) {
         parsed.attendance ||= {};
+        parsed.pendingMemberEvents ||= [];
         parsed.members = parsed.members.map(normalizeMember);
+        const inactiveIds = parsed.members.filter(member => member.active === false).map(member => member.id);
+        if (inactiveIds.length) {
+          parsed.pendingMemberIds = [...new Set([...(parsed.pendingMemberIds || []), ...inactiveIds])];
+          parsed.syncDirty = true;
+        }
         parsed.groups.forEach(group => { group.updatedAt ||= new Date(0).toISOString(); group.active = group.active !== false; });
         Object.values(parsed.attendance).forEach(day => Object.keys(day).forEach(id => {
           if (typeof day[id] === 'string') day[id] = { status: day[id], updatedAt: new Date(0).toISOString() };
@@ -62,8 +72,13 @@
 
   function cleanPersonName(value) { return String(value || '').split(/[\n(]/, 1)[0].trim(); }
 
+  function queueMemberEvent(event) {
+    state.pendingMemberEvents ||= [];
+    state.pendingMemberEvents.push({ ...event, eventId: makeId(), createdAt: new Date().toISOString() });
+  }
+
   function nameStatus(value) {
-    return String(value || '').match(/\(\s*(군복무|유학|기타)\s*\)/)?.[1] || '';
+    return String(value || '').match(/\(\s*(\uAD70\uBCF5\uBB34|\uC720\uD559)\s*\)/)?.[1] || '';
   }
 
   function profileName(name, tag) {
@@ -74,13 +89,13 @@
   function normalizeTag(value) {
     const tag = String(value || '').trim();
     if (tag === LEGACY_MEMBER_TAG) return MEMBER_TAG;
-    return TAGS.includes(tag) ? tag : TAGS[3];
+    return TAGS.includes(tag) ? tag : TAGS[0];
   }
 
   function normalizeMember(member) {
     const cleanName = cleanPersonName(member.name);
-    const legacyMember = String(member.tag || '').trim() === LEGACY_MEMBER_TAG;
-    member.name = String(member.name || '').trim().replace(/[\r\n]+\s*(?=\((?:군복무|유학)\))/, '');
+    const legacyMember = String(member.tag || TAGS[0]).trim() === LEGACY_MEMBER_TAG;
+    member.name = String(member.name || '').trim().replace(/\s*\(\s*\uAE30\uD0C0\s*\)\s*$/, '').replace(/[\r\n]+\s*(?=\((?:\uAD70\uBCF5\uBB34|\uC720\uD559)\))/, '');
     member.tag = nameStatus(member.name) || normalizeTag(member.tag);
     member.isMember = member.isMember == null ? legacyMember : member.isMember === true || String(member.isMember).toLowerCase() === 'true';
     member.active = member.active !== false && String(member.active).toLowerCase() !== 'false';
@@ -174,7 +189,7 @@
     syncTimer = setTimeout(() => syncNow({ quiet: true }), 700);
   }
 
-  function jsonpPull(config, date) {
+  function jsonpPull(config, date, action = 'pull', eventIds = []) {
     return new Promise((resolve, reject) => {
       const callbackName = `attendanceSync_${Date.now()}_${Math.random().toString(36).slice(2)}`;
       const script = document.createElement('script');
@@ -188,9 +203,10 @@
       window[callbackName] = data => finish(null, data);
       script.onerror = () => finish(new Error('Google Sheets에 연결할 수 없어요. URL과 공유 코드를 확인해 주세요.'));
       const url = new URL(config.url);
-      url.searchParams.set('action', 'pull');
+      url.searchParams.set('action', action);
       url.searchParams.set('key', config.key);
       url.searchParams.set('date', date);
+      if (eventIds.length) url.searchParams.set('eventIds', eventIds.join(','));
       url.searchParams.set('callback', callbackName);
       url.searchParams.set('_', String(Date.now()));
       script.src = url.toString();
@@ -199,7 +215,7 @@
   }
 
   async function pushSnapshot(config, date) {
-    const day = ensureDay();
+    const day = state.attendance[date] ||= {};
     const snapshot = {
       sourceSpreadsheetId: SOURCE_SPREADSHEET_ID,
       date,
@@ -209,7 +225,8 @@
         const record = day[member.id] || {};
         return { memberId: member.id, status: record.status || '', updatedAt: record.updatedAt || new Date(0).toISOString(),
           guest: member.guest === true || !member.isMember ? { name: cleanPersonName(member.name), isMember: false } : undefined };
-      })
+      }),
+      memberEvents: state.pendingMemberEvents || []
     };
     const endpoint = new URL(config.url);
     endpoint.searchParams.set('action', 'push');
@@ -258,15 +275,25 @@
         member.name = local.name;
         member.tag = local.tag;
         member.isMember = local.isMember;
+        member.active = local.active;
         member.updatedAt = local.updatedAt;
-        if (member.isMember && !member.hidden) rosterIds.add(member.id);
+        if (member.isMember && !member.hidden && member.active !== false) rosterIds.add(member.id);
         else rosterIds.delete(member.id);
       }
       return member;
     });
+    const retainedIds = new Set(state.members.map(member => member.id));
+    [...pendingIds, ...(state.pendingGuestIds || [])].forEach(id => {
+      if (retainedIds.has(id) || !localMembers.has(id)) return;
+      const local = localMembers.get(id);
+      state.members.push({ ...local });
+      retainedIds.add(id);
+      if (local.isMember && !local.hidden && local.active !== false) rosterIds.add(id);
+    });
     state.attendanceMemberIds = [...rosterIds];
     state.attendanceDateAvailable = remote.attendanceDateAvailable !== false;
     state.supportsNonmemberAttendance = remote.supportsNonmemberAttendance === true;
+    supportsDateOnlyAttendance = remote.supportsDateOnlyAttendance === true;
     state.groups = (state.syncDirty ? mergeById(state.groups, remote.groups) : remote.groups || []).map(item => ({ active: true, ...item }));
     state.attendance[date] ||= {};
     if (!mergeAttendance) return;
@@ -276,6 +303,33 @@
     (remote.attendance || []).filter(item => eligibleIds.has(item.memberId)).forEach(item => {
       state.attendance[date][item.memberId] = item;
     });
+  }
+
+  function mergeRemoteAttendance(remote, date) {
+    if (!remote?.ok || remote.sourceSpreadsheetId !== SOURCE_SPREADSHEET_ID
+        || remote.rosterSource !== '2027-main-sheet' || !Array.isArray(remote.attendance)) {
+      throw new Error(remote?.error || '날짜 출석 데이터를 불러오지 못했어요.');
+    }
+    state.attendanceDateAvailable = remote.attendanceDateAvailable !== false;
+    state.supportsNonmemberAttendance = true;
+    if (pendingAttendanceDates().includes(date)) return;
+    const rosterIds = new Set(state.attendanceMemberIds || state.members
+      .filter(member => member.isMember && !member.hidden && member.active !== false).map(member => member.id));
+    const day = {};
+    rosterIds.forEach(id => { day[id] = { status: '', updatedAt: new Date(0).toISOString() }; });
+    const knownIds = new Set(state.members.map(member => member.id));
+    const eligibleIds = new Set(state.members.filter(member => !member.hidden && member.active !== false).map(member => member.id));
+    remote.attendance.forEach(item => {
+      if (!item?.memberId || item.status !== 'present') return;
+      if (eligibleIds.has(item.memberId)) day[item.memberId] = item;
+      else if (item.guest?.name && !knownIds.has(item.memberId)) {
+        state.members.push({ id: item.memberId, name: item.guest.name, peerGroup: '', matrixRow: 0, tag: TAGS[0],
+          groupId: '', groupName: '', active: true, isMember: false, hidden: false, guest: true, updatedAt: item.updatedAt });
+        knownIds.add(item.memberId);
+        day[item.memberId] = item;
+      }
+    });
+    state.attendance[date] = day;
   }
 
   async function syncNow({ quiet = false } = {}) {
@@ -291,36 +345,26 @@
       if (!quiet) showToast('URL은 /exec로 끝나는 웹 앱 주소여야 해요.');
       return;
     }
+    const syncDate = pendingAttendanceDates().find(date => !pendingAttendanceVerifications.has(date)) || selectedDate;
     syncBusy = true;
     showSyncStatus('Google Sheets와 동기화 중…', 'busy');
+    let pushedRevision = null;
     try {
-      const before = await jsonpPull(config, selectedDate);
-      mergeRemoteData(before, selectedDate, !attendanceDirty);
+      const before = await jsonpPull(config, syncDate);
+      mergeRemoteData(before, syncDate, !pendingAttendanceDates().includes(syncDate));
       saveState(false);
       if (state.syncDirty) {
         const revision = state.localRevision || 0;
         const pending = new Map(state.members.filter(member => (state.pendingMemberIds || []).includes(member.id))
           .map(member => [member.id, { ...member }]));
-        const guestRecords = attendanceSyncMembers(selectedDate).filter(member => !member.isMember)
-          .map(member => ({ id: member.id, status: currentStatus(member.id) }));
-        await pushSnapshot(config, selectedDate);
-        const verified = await jsonpPull(config, selectedDate);
-        if (!verified.ok) throw new Error(verified.error || '시트 저장을 확인하지 못했어요.');
-        for (const record of guestRecords) {
-          const savedStatus = (verified.attendance || []).find(item => item.memberId === record.id)?.status || '';
-          if (savedStatus !== record.status) throw new Error('비회원 출석이 저장되지 않았어요. 최신 Code.gs를 배포한 뒤 다시 동기화해 주세요.');
-        }
-        for (const [id, sent] of pending) {
-          const saved = (verified.members || []).find(member => member.id === id);
-          if (!saved || saved.isMember !== sent.isMember || saved.groupId !== sent.groupId
-              || cleanPersonName(saved.name) !== cleanPersonName(sent.name) || normalizeTag(saved.tag) !== normalizeTag(sent.tag)) {
-            throw new Error('회원·구역 변경이 시트에 저장되지 않았어요. 최신 Code.gs 배포 후 다시 동기화해 주세요.');
-          }
-        }
-        state.pendingMemberIds = (state.pendingMemberIds || []).filter(id =>
-          !pending.has(id) || state.members.find(member => member.id === id)?.updatedAt !== pending.get(id).updatedAt);
-        if ((state.localRevision || 0) === revision) { state.syncDirty = false; attendanceDirty = false; }
-        mergeRemoteData(verified, selectedDate, !attendanceDirty);
+        const syncDay = state.attendance[syncDate] || {};
+        const guestRecords = attendanceSyncMembers(syncDate).filter(member => !member.isMember)
+          .map(member => ({ id: member.id, status: syncDay[member.id]?.status || '' }));
+        const memberEvents = [...(state.pendingMemberEvents || [])];
+        await pushSnapshot(config, syncDate);
+        pushedRevision = revision;
+        pendingAttendanceVerifications.add(syncDate);
+        setTimeout(() => verifySyncInBackground(config, syncDate, revision, pending, guestRecords, memberEvents), 0);
       }
       saveState(false);
       lastSyncTime = Date.now();
@@ -328,7 +372,7 @@
       showSyncStatus(`동기화됨 · ${stamp}`, 'ok');
       if ($('#syncLast')) $('#syncLast').textContent = `마지막 동기화: ${stamp}`;
       renderAll();
-      if (!quiet) showToast('Google Sheets와 동기화했어요.');
+      if (!quiet) showToast(state.syncDirty ? '시트에 저장 요청을 보냈어요.' : 'Google Sheets와 동기화했어요.');
       return true;
     } catch (error) {
       showSyncStatus(`동기화 실패 · ${error.message}`, 'error');
@@ -337,6 +381,66 @@
       return false;
     } finally {
       syncBusy = false;
+      if (queuedDateLoad) {
+        const nextDate = queuedDateLoad;
+        queuedDateLoad = '';
+        loadAttendanceDate(nextDate);
+      } else if (pushedRevision !== null && state.syncDirty
+          && ((state.localRevision || 0) !== pushedRevision
+            || pendingAttendanceDates().some(date => !pendingAttendanceVerifications.has(date)))) queueSync();
+    }
+  }
+
+  async function verifySyncInBackground(config, date, revision, pending, guestRecords, memberEvents) {
+    try {
+      const verified = await jsonpPull(config, date, 'pull', memberEvents.map(event => event.eventId));
+      if (!verified.ok) throw new Error(verified.error || '시트 저장 확인에 실패했어요.');
+      if ((state.localRevision || 0) !== revision) return;
+      for (const record of guestRecords) {
+        const savedStatus = (verified.attendance || []).find(item => item.memberId === record.id)?.status || '';
+        if (savedStatus !== record.status) throw new Error('비회원 출석이 저장되지 않았어요. 최신 Code.gs를 배포한 뒤 다시 동기화해 주세요.');
+      }
+      for (const [id, sent] of pending) {
+        const saved = (verified.members || []).find(member => member.id === id);
+        if (sent.active === false) {
+          if (saved) throw new Error('청년 삭제가 시트에 저장되지 않았어요. 최신 Code.gs를 배포한 뒤 다시 동기화해 주세요.');
+          continue;
+        }
+        if (!saved || saved.isMember !== sent.isMember || saved.groupId !== sent.groupId
+            || cleanPersonName(saved.name) !== cleanPersonName(sent.name) || normalizeTag(saved.tag) !== normalizeTag(sent.tag)) {
+          throw new Error('회원·구역 변경이 시트에 저장되지 않았어요. 최신 Code.gs 배포 후 다시 동기화해 주세요.');
+        }
+      }
+      const confirmedEventIds = new Set(verified.memberChangeEventIds || []);
+      const unconfirmedEvents = memberEvents.filter(event => !confirmedEventIds.has(event.eventId));
+      if (unconfirmedEvents.length) throw new Error('변경 로그가 시트에 저장되지 않았어요. 최신 Code.gs를 배포한 뒤 다시 동기화해 주세요.');
+      const sentEventIds = new Set(memberEvents.map(event => event.eventId));
+      state.pendingMemberEvents = (state.pendingMemberEvents || []).filter(event =>
+        !sentEventIds.has(event.eventId) || !confirmedEventIds.has(event.eventId));
+      state.pendingMemberIds = (state.pendingMemberIds || []).filter(id =>
+        !pending.has(id) || state.members.find(member => member.id === id)?.updatedAt !== pending.get(id).updatedAt);
+      const sentGuestIds = new Set(guestRecords.map(record => record.id));
+      state.pendingGuestIds = (state.pendingGuestIds || []).filter(id => !sentGuestIds.has(id));
+      clearAttendancePending(date);
+      state.syncDirty = pendingAttendanceDates().length > 0 || (state.pendingMemberEvents || []).length > 0;
+      attendanceDirty = state.syncDirty;
+      if (selectedDate === date) mergeRemoteData(verified, date, true);
+      saveState(false);
+      if (selectedDate === date) renderAll();
+      if (state.syncDirty) queueSync();
+    } catch (error) {
+      if ((state.localRevision || 0) !== revision) return;
+      markAttendancePending(date);
+      state.syncDirty = true;
+      attendanceDirty = true;
+      saveState(false);
+      showSyncStatus(`저장 확인 실패 · ${error.message}`, 'error');
+      if ($('#syncLast')) $('#syncLast').textContent = '저장 확인에 실패했어요. 다시 동기화해 주세요.';
+      showToast(error.message || '시트 저장 확인에 실패했어요. 다시 동기화해 주세요.');
+      console.error('Google Sheets background verification failed', error);
+    } finally {
+      pendingAttendanceVerifications.delete(date);
+      if (state.syncDirty && pendingAttendanceDates().some(item => !pendingAttendanceVerifications.has(item))) queueSync();
     }
   }
 
@@ -350,20 +454,42 @@
 
   async function changeAttendanceDate(date) {
     if (!meetingDates().includes(date) || date === selectedDate) return;
-    if (syncBusy || dateChangeBusy) {
-      return showToast('동기화가 끝나면 날짜를 바꿀 수 있어요.');
-    }
+    if (dateChangeBusy) return;
     dateChangeBusy = true;
     clearTimeout(syncTimer);
+    selectedDate = date;
+    state.attendanceDateAvailable = false;
+    renderAttendance();
+    if (syncBusy) { queuedDateLoad = date; return; }
+    await loadAttendanceDate(date);
+  }
+
+  async function loadAttendanceDate(date) {
     try {
-      if (state.syncDirty && (!(await syncNow()) || state.syncDirty)) return;
-      selectedDate = date;
-      state.attendanceDateAvailable = false;
-      renderAttendance();
-      await syncNow();
+      const config = getSyncConfig();
+      if (!config.url || !config.key) throw new Error('Google Sheets 연결 설정이 필요해요.');
+      const remote = await jsonpPull(config, date, supportsDateOnlyAttendance ? 'attendance' : 'pull');
+      if (!remote.ok) throw new Error(remote.error || '?? ?? ???? ???? ????.');
+      if (selectedDate !== date) return;
+      if (remote.supportsDateOnlyAttendance === true && Array.isArray(remote.attendance)
+          && remote.rosterSource === '2027-main-sheet') {
+        mergeRemoteAttendance(remote, date);
+      } else {
+        mergeRemoteData(remote, date, !pendingAttendanceDates().includes(date));
+      }
+      saveState(false);
+    } catch (error) {
+      if (selectedDate === date) {
+        state.attendanceDateAvailable = false;
+        showSyncStatus(`날짜 불러오기 실패 · ${error.message}`, 'error');
+        showToast(error.message || '날짜 출석을 불러오지 못했어요.');
+      }
     } finally {
-      dateChangeBusy = false;
-      renderAttendance();
+      if (selectedDate === date) {
+        dateChangeBusy = false;
+        renderAttendance();
+        if (state.syncDirty && pendingAttendanceDates().some(item => !pendingAttendanceVerifications.has(item))) queueSync();
+      }
     }
   }
 
@@ -422,6 +548,7 @@
     });
     state.attendanceMemberIds = [...new Set((state.attendanceMemberIds || []).map(id => id === fromId ? toId : id))];
     state.pendingMemberIds = (state.pendingMemberIds || []).filter(id => id !== fromId);
+    state.pendingGuestIds = [...new Set((state.pendingGuestIds || []).map(id => id === fromId ? toId : id))];
   }
 
   function renderGuestAttendance() {
@@ -432,6 +559,9 @@
     $('#guestDateLabel').textContent = dateLabel(selectedDate);
     $('#guestList').innerHTML = guests.map(member => memberRow(member)).join('');
     $('#guestEmpty').hidden = guests.length > 0;
+    const exactMatch = guests.some(member => cleanPersonName(member.name).toLocaleLowerCase('ko-KR') === query);
+    $('#guestRegister').hidden = !query || exactMatch;
+    $('#guestRegister').textContent = query ? `“${$('#guestSearch').value.trim()}” 이름 등록하고 출석 체크` : '';
   }
 
   function dateLabel(iso) {
@@ -444,12 +574,27 @@
     return state.attendance[selectedDate];
   }
 
+  function pendingAttendanceDates() {
+    return [...new Set((Array.isArray(state.pendingAttendanceDates) ? state.pendingAttendanceDates : [])
+      .filter(date => meetingDates().includes(date)))];
+  }
+
+  function markAttendancePending(date) {
+    state.pendingAttendanceDates = [...new Set([...pendingAttendanceDates(), date])];
+    attendanceDirty = true;
+  }
+
+  function clearAttendancePending(date) {
+    state.pendingAttendanceDates = pendingAttendanceDates().filter(item => item !== date);
+    attendanceDirty = state.pendingAttendanceDates.length > 0;
+  }
+
   function setStatus(memberId, status) {
     if (dateChangeBusy) return showToast('날짜별 출석을 불러오는 중이에요.');
     if (state.attendanceDateAvailable === false) return showToast('이 날짜는 2027 시트에 출석 열이 없어요. 날짜를 변경해 주세요.');
     const day = ensureDay();
     day[memberId] = { status: status || '', updatedAt: new Date().toISOString() };
-    attendanceDirty = true;
+    markAttendancePending(selectedDate);
     saveState();
     renderAttendance();
   }
@@ -488,13 +633,13 @@
     if (mode === 'attendance') {
       return `<article class="member-row ${status}" data-member-id="${esc(member.id)}">
         <div class="member-avatar">${avatar}</div>
-        <div class="member-info"><b>${esc(member.name)}</b><small>${member.isMember ? '' : '비회원 · '}${esc(group)} · ${peer} · ${esc(member.tag || TAGS[3])}</small></div>
+        <div class="member-info"><div class="member-name-line"><b>${esc(member.name)}</b><span class="membership-badge ${member.isMember ? 'member' : 'nonmember'}">${member.isMember ? '\uD68C\uC6D0' : '\uBE44\uD68C\uC6D0'}</span></div><small>${esc(group)} \u00B7 ${peer} \u00B7 ${esc(member.tag || TAGS[0])}</small></div>
         <button type="button" class="attendance-toggle ${status}" data-attendance-toggle="${esc(member.id)}" aria-label="${esc(member.name)} \uCD9C\uC11D: ${statusText(status)}">${statusText(status)}</button>
       </article>`;
     }
     return `<article class="member-row" data-member-id="${esc(member.id)}">
       <div class="member-avatar">${avatar}</div>
-      <div class="member-info"><b>${esc(member.name)}</b><small>${peer} · ${esc(member.tag || TAGS[3])} · ${esc(group)}</small></div>
+      <div class="member-info"><div class="member-name-line"><b>${esc(member.name)}</b><span class="membership-badge ${member.isMember ? 'member' : 'nonmember'}">${member.isMember ? '\uD68C\uC6D0' : '\uBE44\uD68C\uC6D0'}</span></div><small>${esc(group)} \u00B7 ${peer} \u00B7 ${esc(member.tag || TAGS[0])}</small></div>
       <button type="button" data-edit-member="${esc(member.id)}">\uC218\uC815</button>
       <button type="button" data-delete-member="${esc(member.id)}">\uC0AD\uC81C</button>
     </article>`;
@@ -514,7 +659,8 @@
   }
 
   function renderAttendance() {
-    const registeredMembers = attendanceMembers().filter(member => member.isMember);
+    const allAttendanceMembers = attendanceMembers();
+    const registeredMembers = allAttendanceMembers.filter(member => member.isMember);
     const dates = meetingDates();
     const dateSelect = $('#attendanceDate');
     if (dateSelect) {
@@ -527,28 +673,32 @@
     const filterCount = $('#attendanceFilterCount');
     if (filterCount) {
       filterCount.hidden = !attendanceFilterClicked;
-      filterCount.textContent = attendanceFilterClicked ? `${registeredMembers.filter(member => attendanceFilter === '전체' || member.tag === attendanceFilter).length}명` : '';
+      filterCount.textContent = attendanceFilterClicked ? allAttendanceMembers.filter(member => (attendanceKindFilter === 'all' || (attendanceKindFilter === 'member' ? member.isMember && currentStatus(member.id) === 'present' : !member.isMember && currentStatus(member.id) === 'present')) && (attendanceFilter === '\uC804\uCCB4' || member.tag === attendanceFilter)).length + '\uBA85' : '';
     }
     const list = $('#attendanceList');
     const empty = $('#emptyAttendance');
     if ($('#peopleSort')) $('#peopleSort').value = attendanceSort;
     const query = ($('#peopleSearch')?.value || '').trim().toLocaleLowerCase('ko-KR');
-    const members = attendanceMembers()
+    const members = allAttendanceMembers
+      .filter(member => attendanceKindFilter === 'all' || (attendanceKindFilter === 'member' ? member.isMember && currentStatus(member.id) === 'present' : !member.isMember && currentStatus(member.id) === 'present'))
       .filter(member => attendanceFilter === '\uC804\uCCB4' || member.tag === attendanceFilter)
       .filter(member => !query || member.name.toLocaleLowerCase('ko-KR').includes(query))
       .sort((a, b) => comparePeople(a, b, attendanceSort));
-    const day = ensureDay();
     if (list) list.innerHTML = members.map(member => memberRow(member)).join('');
-    const attendanceIds = new Set(attendanceMembers().map(member => member.id));
+    const attendanceIds = new Set(allAttendanceMembers.map(member => member.id));
     if (empty) empty.classList.toggle('hidden', attendanceIds.size > 0);
     $('#searchEmpty')?.classList.toggle('hidden', attendanceIds.size === 0 || members.length > 0);
-    const registeredIds = new Set(registeredMembers.map(member => member.id));
     const present = registeredMembers.filter(member => currentStatus(member.id) === 'present').length;
-    const checked = Object.keys(day).filter(id => registeredIds.has(id) && Boolean(currentStatus(id))).length;
     $('#presentCount').textContent = String(present);
     $('#activeCount').textContent = String(registeredMembers.length);
-    $('#checkedCount').textContent = String(checked);
-    if ($('#guestPresentCount')) $('#guestPresentCount').textContent = `회원 ${attendanceMembers().filter(member => member.isMember && currentStatus(member.id) === 'present').length}명 · 비회원 ${attendanceMembers().filter(member => !member.isMember && currentStatus(member.id) === 'present').length}명 출석`;
+    if ($('#guestPresentCount')) {
+      const memberPresentCount = allAttendanceMembers.filter(member => member.isMember && currentStatus(member.id) === 'present').length;
+      const guestPresentCount = allAttendanceMembers.filter(member => !member.isMember && currentStatus(member.id) === 'present').length;
+      $('#guestPresentCount').innerHTML =
+        '<button type="button" class="attendance-kind-button' + (attendanceKindFilter === 'member' ? ' selected' : '') + '" data-attendance-kind="member" aria-pressed="' + (attendanceKindFilter === 'member') + '">\uD68C\uC6D0 ' + memberPresentCount + '\uBA85 \uCD9C\uC11D</button>' +
+        '<span> \u00B7 </span>' +
+        '<button type="button" class="attendance-kind-button' + (attendanceKindFilter === 'guest' ? ' selected' : '') + '" data-attendance-kind="guest" aria-pressed="' + (attendanceKindFilter === 'guest') + '">\uBE44\uD68C\uC6D0 ' + guestPresentCount + '\uBA85 \uCD9C\uC11D</button>';
+    }
     if ($('#guestAttendanceDialog')?.open) renderGuestAttendance();
     const percent = registeredMembers.length ? Math.round((present / registeredMembers.length) * 100) : 0;
     $('#progressText').textContent = `${percent}%`;
@@ -569,7 +719,7 @@
     const filterCount = $('#memberFilterCount');
     if (filterCount) {
       filterCount.hidden = !memberFilterClicked;
-      filterCount.textContent = memberFilterClicked ? `${activeMembers.filter(member => memberFilter === '전체' || member.tag === memberFilter).length}명` : '';
+      filterCount.textContent = memberFilterClicked ? activeMembers.filter(member => memberFilter === '\uC804\uCCB4' || member.tag === memberFilter).length + '\uBA85' : '';
     }
     const query = ($('#memberSearch')?.value || '').trim().toLocaleLowerCase('ko-KR');
     const members = state.members.filter(member => member.active !== false
@@ -659,12 +809,34 @@
 
   function deleteMember(id) {
     const member = state.members.find(item => item.id === id);
-    if (!member || !confirm(`${member.name} 청년을 삭제할까요? 출석 기록도 함께 삭제됩니다.`)) return;
+    if (!member) return;
+    $('#deleteMemberName').textContent = `${member.name} 청년을 삭제하는 이유를 선택해 주세요.`;
+    $('#deleteMemberReason').value = '';
+    $('#deleteMemberOther').value = '';
+    $('#deleteMemberOtherWrap').classList.add('hidden');
+    closeDialog($('#memberDialog'));
+    showDialog($('#deleteMemberDialog'));
+    $('#deleteMemberConfirm').dataset.memberId = id;
+  }
+
+  function confirmDeleteMember() {
+    const id = $('#deleteMemberConfirm').dataset.memberId;
+    const member = state.members.find(item => item.id === id);
+    const selectedReason = $('#deleteMemberReason').value;
+    const reason = selectedReason === '직접 입력' ? $('#deleteMemberOther').value.trim() : selectedReason;
+    if (!member) return closeDialog($('#deleteMemberDialog'));
+    if (!selectedReason || (selectedReason === '직접 입력' && !reason)) return showToast('삭제 이유를 선택하거나 입력해 주세요.');
+    queueMemberEvent({ type: 'deleted', memberId: id, name: cleanPersonName(member.name), fromMember: member.isMember === true,
+      toMember: null, reason });
     member.active = false;
     member.updatedAt = new Date().toISOString();
+    state.pendingMemberIds = [...new Set([...(state.pendingMemberIds || []), id])];
+    state.attendanceMemberIds = (state.attendanceMemberIds || []).filter(memberId => memberId !== id);
+    Object.values(state.attendance || {}).forEach(day => { delete day[id]; });
+    state.pendingGuestIds = (state.pendingGuestIds || []).filter(memberId => memberId !== id);
     saveState();
     renderAll();
-    closeDialog($('#memberDialog'));
+    closeDialog($('#deleteMemberDialog'));
     showToast('청년을 삭제했어요.');
   }
 
@@ -711,7 +883,7 @@
     if (nameIndex < 0) throw new Error('CSV needs a name column.');
     return rows.slice(1).map(row => ({
       name: (row[nameIndex] || '').trim(),
-      tag: normalizeTag(row[tagIndex] || TAGS[3]),
+      tag: normalizeTag(row[tagIndex] || TAGS[0]),
       isMember: memberIndex >= 0 ? String(row[memberIndex] || '').toLowerCase() === 'true' : String(row[tagIndex] || '') === LEGACY_MEMBER_TAG,
       peerGroup: (row[peerIndex] || '').trim(),
       groupName: (row[groupIndex] || '').trim()
@@ -730,7 +902,9 @@
         if (!group) { group = { id: makeId(), name: item.groupName, active: true, updatedAt: new Date().toISOString() }; state.groups.push(group); }
         groupId = group.id;
       }
-      state.members.push(normalizeMember({ id: makeId(), name: item.name, tag: item.tag, isMember: item.isMember, peerGroup: item.peerGroup || '', groupId, active: true, updatedAt: new Date().toISOString() }));
+      const newMember = normalizeMember({ id: makeId(), name: item.name, tag: item.tag, isMember: item.isMember, peerGroup: item.peerGroup || '', groupId, active: true, updatedAt: new Date().toISOString() });
+      state.members.push(newMember);
+      queueMemberEvent({ type: 'created', memberId: newMember.id, name: cleanPersonName(newMember.name), fromMember: null, toMember: newMember.isMember, reason: '' });
       added++;
     });
     saveState();
@@ -756,7 +930,7 @@
   }
 
   function exportMembersCSV() {
-    const lines = [['이름', '분류', '소속'], ...state.members.map(member => [member.name, member.tag || '기타', groupName(member.groupId)])];
+    const lines = [['이름', '분류', '소속'], ...state.members.map(member => [member.name, member.tag || TAGS[0], groupName(member.groupId)])];
     download('청년부_명단.csv', lines.map(row => row.map(csvCell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
   }
 
@@ -791,6 +965,12 @@
     }));
 
     $('#peopleSearch')?.addEventListener('input', renderAttendance);
+    $('#guestPresentCount')?.addEventListener('click', event => {
+      const button = event.target.closest('[data-attendance-kind]');
+      if (!button || button.disabled) return;
+      attendanceKindFilter = attendanceKindFilter === button.dataset.attendanceKind ? 'all' : button.dataset.attendanceKind;
+      renderAttendance();
+    });
     $('#memberSearch')?.addEventListener('input', renderMembers);
     $('#peopleSort')?.addEventListener('change', event => { attendanceSort = event.target.value; renderAttendance(); });
     $('#settingsBtn').addEventListener('click', () => $('[data-page="settingsPage"]')?.click());
@@ -808,7 +988,7 @@
     $('#calendarDays').addEventListener('click', event => {
       const button = event.target.closest('[data-calendar-date]');
       if (!button || button.disabled) return;
-      if (syncBusy || dateChangeBusy) return showToast('동기화가 끝나면 날짜를 바꿀 수 있어요.');
+      if (dateChangeBusy) return showToast('날짜별 출석을 불러오는 중이에요.');
       closeDialog($('#attendanceCalendar'));
       changeAttendanceDate(button.dataset.calendarDate);
     });
@@ -825,7 +1005,7 @@
       if (state.attendanceDateAvailable === false) return showToast('시트에 출석 열이 있는 날짜를 선택해 주세요.');
       if (!Object.keys(ensureDay()).length || !confirm(`${dateLabel(selectedDate)} 출석 체크를 초기화할까요?`)) return;
       const day = ensureDay();
-      attendanceDirty = true;
+      markAttendancePending(selectedDate);
       attendanceMembers().forEach(member => { day[member.id] = { status: '', updatedAt: new Date().toISOString() }; });
       saveState(); renderAttendance(); showToast('출석 체크를 초기화했어요.');
     });
@@ -838,18 +1018,20 @@
       showDialog($('#guestAttendanceDialog'));
     });
     $('#guestSearch').addEventListener('input', renderGuestAttendance);
-    $('#guestAddForm').addEventListener('submit', event => {
-      event.preventDefault();
-      const name = $('#guestNewName').value.trim();
+    $('#guestRegister').addEventListener('click', () => {
+      const name = $('#guestSearch').value.trim();
       if (!name) return;
       const normalizedName = cleanPersonName(name).toLocaleLowerCase('ko-KR');
       const member = state.members.find(item => item.active !== false && cleanPersonName(item.name).toLocaleLowerCase('ko-KR') === normalizedName)
-        || normalizeMember({id:stableMemberId({name,peerGroup:''}),name,tag:TAGS[3],isMember:false,active:true,groupId:'',peerGroup:'',guest:true,updatedAt:new Date().toISOString()});
-      if (!state.members.some(item => item.id === member.id)) state.members.push(member);
+        || normalizeMember({id:stableMemberId({name,peerGroup:''}),name,tag:TAGS[0],isMember:false,active:true,groupId:'',peerGroup:'',guest:true,updatedAt:new Date().toISOString()});
+      if (!state.members.some(item => item.id === member.id)) {
+        state.members.push(member);
+        queueMemberEvent({ type: 'created', memberId: member.id, name: cleanPersonName(member.name), fromMember: null, toMember: false, reason: '' });
+      }
+      if (!member.isMember) state.pendingGuestIds = [...new Set([...(state.pendingGuestIds || []), member.id])];
       ensureDay()[member.id] = {status:'present',updatedAt:new Date().toISOString()};
-      attendanceDirty = true;
+      markAttendancePending(selectedDate);
       saveState();
-      $('#guestNewName').value = '';
       $('#guestSearch').value = '';
       renderAttendance();
       renderGuestAttendance();
@@ -885,8 +1067,10 @@
       }
       if (id) {
         const member = state.members.find(item => item.id === id);
+        const wasMember = member.isMember === true;
         const newId = member.isMember === false && isMember ? stableMemberId({...member,name}) : id;
         Object.assign(member, { id:newId, name, tag, isMember, groupId, active: true, updatedAt: new Date().toISOString() });
+        if (wasMember !== isMember) queueMemberEvent({ type: 'membership_changed', memberId: newId, name: cleanPersonName(name), fromMember: wasMember, toMember: isMember, reason: '' });
         if (isMember) member.guest = false;
         migrateAttendanceId(id,newId);
         state.pendingMemberIds = [...new Set([...(state.pendingMemberIds || []), newId])];
@@ -895,12 +1079,25 @@
         else attendanceIds.delete(newId);
         state.attendanceMemberIds = [...attendanceIds];
       } else {
-        state.members.push({ id: makeId(), name, tag, isMember, groupId, active: true, updatedAt: new Date().toISOString() });
+        const newId = makeId();
+        state.members.push({ id: newId, name, tag, isMember, groupId, active: true, updatedAt: new Date().toISOString() });
+        queueMemberEvent({ type: 'created', memberId: newId, name: cleanPersonName(name), fromMember: null, toMember: isMember, reason: '' });
       }
       saveState(); renderAll(); closeDialog($('#memberDialog'));
       showToast(id ? '청년 정보를 수정했어요.' : '청년을 추가했어요.');
     });
     $('#deleteMember').addEventListener('click', () => deleteMember($('#memberId').value));
+    $('#deleteMemberReason').addEventListener('change', () => {
+      const custom = $('#deleteMemberReason').value === '직접 입력';
+      $('#deleteMemberOtherWrap').classList.toggle('hidden', !custom);
+      if (custom) setTimeout(() => $('#deleteMemberOther')?.focus(), 50);
+    });
+    $('#deleteMemberConfirm').addEventListener('click', confirmDeleteMember);
+    $('#deleteMemberCancel').addEventListener('click', () => closeDialog($('#deleteMemberDialog')));
+    $('#deleteMemberClose').addEventListener('click', () => closeDialog($('#deleteMemberDialog')));
+    $('#deleteMemberDialog').addEventListener('click', event => {
+      if (event.target === event.currentTarget) closeDialog(event.currentTarget);
+    });
     $('#cancelMember').addEventListener('click', () => closeDialog($('#memberDialog')));
     $('#memberDialog').addEventListener('click', event => {
       if (event.target === event.currentTarget || event.target.closest('.close-dialog')) closeDialog(event.currentTarget);
