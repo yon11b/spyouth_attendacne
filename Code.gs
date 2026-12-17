@@ -1,5 +1,5 @@
 /**
- * Version: v24 (2026-12-13, provide group leader names to the app)
+ * Version: v39 (2026-12-17, separate attendance totals, preserve removed-member history, developer log API, member info edit logs, registration details and JSON log column, member added time for recent sort, real push request JSON in log, two-line JSON cells, No. column = birth year, removed-member attendance sheet, totals from main sheet only, GuestAttendance removed)
  * Attendance cells store O for member attendance and △ for nonmember attendance.
  * Unchanged roster and group payloads skip full-sheet synchronization work.
  * Guest history migration and conditional formatting are skipped when already current.
@@ -38,9 +38,10 @@ function setupAttendanceSheets() {
 
 function doGet(e) {
   const params = (e && e.parameter) || {};
-  if (params.action !== 'pull' && params.action !== 'attendance') return output_({ ok: true, message: 'Attendance sync endpoint is ready.' });
+  if (params.action !== 'pull' && params.action !== 'attendance' && params.action !== 'logs') return output_({ ok: true, message: 'Attendance sync endpoint is ready.' });
   if (!authorized_(params.key)) return output_({ ok: false, error: '공유 코드가 올바르지 않습니다.' }, params.callback);
   try {
+    if (params.action === 'logs') return output_(readDeveloperLogs_(params), params.callback);
     const date = /^\d{4}-\d{2}-\d{2}$/.test(params.date || '') ? params.date : today_();
     const eventIds = String(params.eventIds || '').split(',').filter(Boolean);
     return output_(params.action === 'attendance' ? pullAttendance_(date) : pull_(date, eventIds), params.callback);
@@ -61,9 +62,12 @@ function doPost(e) {
     syncIfChanged_('GROUPS_SYNC_HASH_V1', payload.groups || [], () => syncGroups_(payload.groups || []));
     const attendanceSheet = sourceSpreadsheet_().getSheetByName(MAIN_ATTENDANCE_SHEET);
     if (attendanceSheet) ensureSymbolAttendance_(sourceSpreadsheet_(), attendanceSheet);
-    syncIfChanged_('MEMBERS_SYNC_HASH_V2', payload.members || [], () => syncMembers_(payload.members || []));
+    syncIfChanged_('MEMBERS_SYNC_HASH_V2', payload.members || [], () => {
+      syncMembers_(payload.members || []);
+      try { fillNoColumn_(sourceSpreadsheet_().getSheetByName(MAIN_ATTENDANCE_SHEET)); } catch (error) { console.error(error); }
+    });
     syncAttendance_(date, payload.attendance || []);
-    appendMemberChangeLogs_(sourceSpreadsheet_(), payload.memberEvents || []);
+    appendMemberChangeLogs_(sourceSpreadsheet_(), payload.memberEvents || [], payload);
     return ContentService.createTextOutput('ok');
   } catch (error) {
     console.error(error);
@@ -162,6 +166,8 @@ function pull_(date, requestedEventIds = []) {
       groups.push({id: member.groupId, name: member.groupName, active: true, updatedAt: new Date(0).toISOString()});
     }
   });
+  const addedTimes = readMemberAddedTimes_(ss);
+  members.forEach(member => { member.addedAt = addedTimes[member.id] || ''; });
   const roster = members.filter(member => member.isMember && !member.hidden);
   const visibleMembers = [...members];
   const attendance = readAttendance_(ss, members.filter(member => !member.hidden), date, rows);
@@ -170,7 +176,7 @@ function pull_(date, requestedEventIds = []) {
     if (knownIds.has(item.memberId)) return;
     visibleMembers.push({ id: item.memberId, name: item.name, peerGroup: '', matrixRow: 0,
       tag: MEMBER_TAG, groupId: '', groupName: '', active: true, isMember: false, hidden: false,
-      guest: true, updatedAt: new Date(0).toISOString() });
+      guest: true, updatedAt: new Date(0).toISOString(), addedAt: addedTimes[item.memberId] || '' });
     knownIds.add(item.memberId);
   });
   return { ok: true, date, matrix: true, rosterSource: '2027-main-sheet', sourceSpreadsheetId: SOURCE_SPREADSHEET_ID,
@@ -194,18 +200,21 @@ function readGroupLeaders_(ss) {
   return leaders;
 }
 
-function appendMemberChangeLogs_(ss, events) {
+function appendMemberChangeLogs_(ss, events, payload) {
   if (!Array.isArray(events) || !events.length) return;
   const sheetName = 'MemberChangeLog';
-  const headers = ['eventId', '기록 시각', '변경 유형', '이름', '회원 ID', '변경 전', '변경 후', '제적 사유', '비고'];
+  const headers = ['eventId', '기록 시각', '변경 유형', '이름', '회원 ID', '변경 전', '변경 후', '제적 사유', '비고', 'JSON'];
   const sheet = ss.getSheetByName(sheetName) || ss.insertSheet(sheetName);
   if (sheet.getLastRow() === 0) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
     sheet.setFrozenRows(1);
     sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
-  } else if (sheet.getRange(1, headers.length).getDisplayValue() !== headers[headers.length - 1]) {
-    sheet.getRange(1, headers.length).setValue(headers[headers.length - 1]);
-    sheet.getRange(1, headers.length).setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
+  } else {
+    const current = sheet.getRange(1, 1, 1, headers.length).getDisplayValues()[0];
+    headers.forEach((header, index) => {
+      if (index < 8 || current[index] === header) return;
+      sheet.getRange(1, index + 1).setValue(header).setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
+    });
   }
   const lastRow = sheet.getLastRow();
   const existing = new Set(lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, 1).getDisplayValues().flat() : []);
@@ -214,17 +223,53 @@ function appendMemberChangeLogs_(ss, events) {
     if (!event || !/^[A-Za-z0-9-]{8,80}$/.test(String(event.eventId || '')) || existing.has(event.eventId)) return;
     const type = event.type === 'created' ? '신규 등록'
       : event.type === 'deleted' ? '제적'
-      : event.type === 'membership_changed' ? '회원 상태 변경' : '';
+      : event.type === 'membership_changed' ? '회원 상태 변경'
+      : event.type === 'updated' ? '정보 수정' : '';
     if (!type) return;
+    const logText_ = value => { const text = String(value || '').slice(0, 500); return /^[=+\-@]/.test(text) ? "'" + text : text; };
     rows.push([String(event.eventId), event.createdAt || new Date().toISOString(), type,
       cleanName_(event.name), String(event.memberId || ''),
-      event.fromMember == null ? '' : (event.fromMember ? '회원' : '비회원'),
-      event.toMember == null ? '' : (event.toMember ? '회원' : '비회원'),
+      event.type === 'updated' ? logText_(event.fromText) : event.fromMember == null ? '' : (event.fromMember ? '회원' : '비회원'),
+      event.type === 'updated' || (event.type === 'created' && event.toText) ? logText_(event.toText) : event.toMember == null ? '' : (event.toMember ? '회원' : '비회원'),
       event.type === 'deleted' ? String(event.reason || '') : '',
-      event.type === 'deleted' ? String(event.note || '') : '']);
+      event.type === 'deleted' ? String(event.note || '') : '',
+      requestJsonForEvent_(payload || {}, event)]);
     existing.add(event.eventId);
   });
   if (rows.length) sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
+  // JSON 열은 내용은 그대로 두고 시트에서는 두 줄만 보이게 한다. 셀을 클릭하면 수식 입력줄에서 전체가 보인다.
+  if (sheet.getLastRow() > 1) {
+    sheet.getRange(2, headers.length, sheet.getLastRow() - 1, 1).setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP);
+    sheet.setRowHeightsForced(2, sheet.getLastRow() - 1, 40);
+  }
+}
+
+// 앱이 실제로 보낸 push 요청 본문을 그대로 쓰되, 셀 크기 제한 때문에 목록은 이 사람 것만 남긴다.
+function requestJsonForEvent_(payload, event) {
+  const id = String(event.memberId || '');
+  const request = {};
+  Object.keys(payload).forEach(key => {
+    const value = payload[key];
+    if (key === 'members') request[key] = (value || []).filter(item => item && item.id === id);
+    else if (key === 'attendance') request[key] = (value || []).filter(item => item && item.memberId === id);
+    else if (key === 'memberEvents') request[key] = (value || []).filter(item => item && item.eventId === event.eventId);
+    else if (key === 'groups') request[key] = (value || []).filter(group => (payload.members || []).some(member => member && member.id === id && member.groupId === group.id));
+    else request[key] = value;
+  });
+  const text = JSON.stringify({ action: 'push', method: 'POST', body: request }, null, 2);
+  return text.length > 45000 ? text.slice(0, 45000) + '\n... (잘림)' : text;
+}
+
+function readMemberAddedTimes_(ss) {
+  const sheet = ss.getSheetByName('MemberChangeLog');
+  const times = {};
+  if (!sheet || sheet.getLastRow() < 2) return times;
+  sheet.getRange(2, 2, sheet.getLastRow() - 1, 4).getValues().forEach(([time, type, , memberId]) => {
+    if (type !== '신규 등록' || !memberId) return;
+    const iso = time instanceof Date ? time.toISOString() : String(time || '');
+    if (!times[memberId] || iso > times[memberId]) times[memberId] = iso;
+  });
+  return times;
 }
 
 function readMemberChangeEventIds_(ss, requestedIds) {
@@ -277,10 +322,11 @@ function syncMembers_(incoming) {
   const groups = readRows_(ss, SHEETS.groups).map(group => ({...group, active: bool_(group.active)}));
   let members = new Map(matrixRoster_(sheet, groups).map(member => [member.id, member]));
   const removalItems = (incoming || []).filter(item => item && item.active === false);
-  removalItems.forEach(item => removeGuestAttendanceForMember_(ss, item.id));
+
   const removals = removalItems
     .map(item => members.get(item.id)).filter(Boolean).sort((a, b) => b.matrixRow - a.matrixRow);
   removals.forEach(member => {
+    archiveMemberAttendance_(ss, sheet, member);
     const typeSheet = ss.getSheetByName('AttendanceTypes');
     if (typeSheet && member.matrixRow <= typeSheet.getLastRow()) typeSheet.deleteRow(member.matrixRow);
     sheet.deleteRow(member.matrixRow);
@@ -289,7 +335,6 @@ function syncMembers_(incoming) {
   const updates = new Map();
   const membershipUpdates = new Map();
   const profiles = [];
-  let needsGuestMigration = false;
   (incoming || []).forEach(item => {
     if (!item || item.active === false) return;
     let member = members.get(item.id);
@@ -310,10 +355,8 @@ function syncMembers_(incoming) {
         throw new Error('같은 또래에 동일한 이름이 이미 있어요.');
       }
       profiles.push({member, fullName, identity, tag, peerGroup});
-      if (fullName !== member.name) needsGuestMigration = true;
     }
     if (typeof item.isMember === 'boolean' && item.isMember !== member.isMember) {
-      needsGuestMigration = true;
       const label = item.isMember ? LEGACY_MEMBER_TAG : '비회';
       if (!membershipUpdates.has(label)) membershipUpdates.set(label, []);
       membershipUpdates.get(label).push('D' + member.matrixRow);
@@ -348,24 +391,55 @@ function syncMembers_(incoming) {
     member.name = fullName;
     member.tag = tag;
   });
-  if (needsGuestMigration) {
-    const sentById = new Map((incoming || []).filter(item => item && item.id).map(item => [item.id, item]));
-    const migrationMembers = [...members.values()].map(member => {
-      const sent = sentById.get(member.id);
-      return sent && typeof sent.isMember === 'boolean'
-        ? { ...member, isMember: sent.isMember, name: sent.name || member.name }
-        : member;
-    });
-    migrateGuestAttendance_(ss, migrationMembers);
-  }
+
 }
 
-function removeGuestAttendanceForMember_(ss, memberId) {
-  const sheet = ss.getSheetByName('GuestAttendance');
-  if (!sheet || sheet.getLastRow() < 2) return;
-  const matches = sheet.getRange(2, 2, sheet.getLastRow() - 1, 1)
-    .createTextFinder(String(memberId)).matchEntireCell(true).findAll();
-  matches.map(cell => cell.getRow()).sort((a, b) => b - a).forEach(row => sheet.deleteRow(row));
+// Archive before deleting the matrix row. Repeated calls update the same date/id.
+function archiveMemberAttendance_(ss, sheet, member) {
+  const lastColumn = sheet.getLastColumn();
+  if (lastColumn < 13) return;
+  const months = sheet.getRange(1, 1, 1, lastColumn).getDisplayValues()[0];
+  const days = sheet.getRange(2, 1, 1, lastColumn).getDisplayValues()[0];
+  const values = sheet.getRange(member.matrixRow, 1, 1, lastColumn).getValues()[0];
+  const removedAt = new Date().toISOString();
+  const rows = [];
+  let month = '';
+  months.forEach((heading, index) => {
+    const match = String(heading).match(/^(\d{1,2})월$/);
+    if (match) month = match[1];
+    if (index < 12 || !month || !/^\d{1,2}$/.test(String(days[index]))) return;
+    const mark = normalizeAttendanceMark_(values[index], member.isMember);
+    if (!mark) return;
+    const date = '2027-' + month.padStart(2, '0') + '-' + String(days[index]).padStart(2, '0');
+    rows.push([date, member.id, nameKey_(member.name), member.peerGroup || '', mark, removedAt]);
+  });
+  appendRemovedAttendance_(ss, rows);
+}
+
+const REMOVED_ATTENDANCE_SHEET = '제적자 출석';
+
+// 제적된 사람의 예전 출석만 따로 보관한다. 합계 수식에는 들어가지 않는다.
+function removedAttendanceSheet_(ss) {
+  let sheet = ss.getSheetByName(REMOVED_ATTENDANCE_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(REMOVED_ATTENDANCE_SHEET);
+    sheet.getRange(1, 1, 1, 6).setValues([['날짜', '회원 ID', '이름', '또래', '출석 표시', '제적 시각']])
+      .setFontWeight('bold').setBackground('#6256d9').setFontColor('#ffffff');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function appendRemovedAttendance_(ss, rows) {
+  if (!rows.length) return;
+  const sheet = removedAttendanceSheet_(ss);
+  const lastRow = sheet.getLastRow();
+  const existing = new Set(lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, 2).getDisplayValues().map(row => row[0] + '|' + row[1]) : []);
+  const fresh = rows.filter(row => !existing.has(row[0] + '|' + row[1]));
+  if (!fresh.length) return;
+  sheet.getRange(lastRow + 1, 1, fresh.length, 1).setNumberFormat('@');
+  sheet.getRange(lastRow + 1, 4, fresh.length, 1).setNumberFormat('@');
+  sheet.getRange(lastRow + 1, 1, fresh.length, 6).setValues(fresh);
 }
 
 function renameGroupLeader_(ss, member, fullName) {
@@ -450,55 +524,6 @@ function syncAttendance_(date, incoming) {
   try {
     const updates = new Map();
     const timestamps = {};
-    let guestArchive = null;
-    const getGuestArchive = () => {
-      if (guestArchive) return guestArchive;
-      const archiveSheet = guestAttendanceSheet_(ss);
-      const lastRow = archiveSheet.getLastRow();
-      const rows = lastRow > 1 ? archiveSheet.getRange(2, 1, lastRow - 1, 5).getValues() : [];
-      const index = new Map();
-      rows.forEach((row, i) => {
-        const archivedDate = row[0] instanceof Date
-          ? Utilities.formatDate(row[0], Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(row[0] || '');
-        if (row[1]) index.set(archivedDate + '|' + String(row[1]), i);
-      });
-      guestArchive = { sheet: archiveSheet, rows, originalCount: rows.length, index, changed: new Set() };
-      return guestArchive;
-    };
-    const hasGuestAttendanceForDate = (id, name) => {
-      if (!ss.getSheetByName('GuestAttendance')) return false;
-      const archive = getGuestArchive();
-      const index = archive.index.get(date + '|' + String(id));
-      if (index !== undefined) return archive.rows[index][3] === 'present';
-      const matches = archive.rows.filter(row => {
-        const archivedDate = row[0] instanceof Date
-          ? Utilities.formatDate(row[0], Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(row[0] || '');
-        return archivedDate === date && cleanName_(row[2]) === cleanName_(name);
-      });
-      return matches.length === 1 && matches[0][3] === 'present';
-    };
-    const recordGuest = (id, name, status, updatedAt, insertIfMissing) => {
-      if (!insertIfMissing && !ss.getSheetByName('GuestAttendance')) return;
-      const archive = getGuestArchive();
-      const key = date + '|' + id;
-      const index = archive.index.get(key);
-      const next = [date, id, name, status, iso_(updatedAt)];
-      if (index === undefined) {
-        if (!insertIfMissing) return;
-        archive.index.set(key, archive.rows.length);
-        archive.rows.push(next);
-        archive.changed.add(archive.rows.length - 1);
-        return;
-      }
-      const old = archive.rows[index];
-      const oldDate = old[0] instanceof Date
-        ? Utilities.formatDate(old[0], Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(old[0] || '');
-      const oldUpdatedAt = old[4] instanceof Date ? old[4].toISOString() : String(old[4] || '');
-      if (oldDate === next[0] && String(old[1]) === String(next[1]) && String(old[2]) === String(next[2])
-          && String(old[3] || '') === String(next[3]) && oldUpdatedAt === next[4]) return;
-      archive.rows[index] = next;
-      archive.changed.add(index);
-    };
     let columnLabel = '';
     for (let column = dateColumn; column > 0; column = Math.floor((column - 1) / 26)) {
       columnLabel = String.fromCharCode(65 + (column - 1) % 26) + columnLabel;
@@ -521,7 +546,6 @@ function syncAttendance_(date, incoming) {
           updates.set(columnLabel + created.matrixRow, mark);
           timestamps[matrixTimestampKey_(created.matrixRow, dateColumn)] = iso_(item.updatedAt);
         }
-        recordGuest(String(item.memberId), name, normalizeStatus_(item.status), item.updatedAt, true);
         return;
       }
       const name = String(member.name || '');
@@ -537,15 +561,11 @@ function syncAttendance_(date, incoming) {
         sheet.getRange(row, 4).setValue('\uBE44\uD68C');
         member.isMember = false;
       }
-      const archivedGuestAttendance = present && member.isMember
-        ? hasGuestAttendanceForDate(item.memberId, member.name) : false;
       const currentGuestAttendance = appMarksGuest || !member.isMember;
       const existingMark = normalizeAttendanceMark_(existingMarks[row - 4]?.[0], member.isMember);
-      const mark = present ? (existingMark || (archivedGuestAttendance || currentGuestAttendance ? '\u25B3' : 'O')) : '';
+      const mark = present ? (existingMark || (currentGuestAttendance ? '\u25B3' : 'O')) : '';
       updates.set(columnLabel + row, mark);
       timestamps[matrixTimestampKey_(row, dateColumn)] = iso_(item.updatedAt);
-      if (mark === '\u25B3') recordGuest(String(item.memberId), cleanName_(member.name), 'present', item.updatedAt, true);
-      else recordGuest(String(item.memberId), cleanName_(member.name), '', item.updatedAt, false);
     });
     const marks = [...new Set(updates.values())];
     marks.forEach(mark => {
@@ -553,101 +573,13 @@ function syncAttendance_(date, incoming) {
       if (cells.length) sheet.getRangeList(cells).setValue(mark);
     });
     if (updates.size) PropertiesService.getScriptProperties().setProperties(timestamps);
-    if (guestArchive && guestArchive.changed.size) {
-      const existingIndexes = [...guestArchive.changed].filter(index => index < guestArchive.originalCount).sort((a, b) => a - b);
-      for (let i = 0; i < existingIndexes.length;) {
-        let end = i + 1;
-        while (end < existingIndexes.length && existingIndexes[end] === existingIndexes[end - 1] + 1) end++;
-        const firstIndex = existingIndexes[i];
-        guestArchive.sheet.getRange(firstIndex + 2, 1, end - i, 5)
-          .setValues(guestArchive.rows.slice(firstIndex, existingIndexes[end - 1] + 1));
-        i = end;
-      }
-      if (guestArchive.rows.length > guestArchive.originalCount) {
-        const appended = guestArchive.rows.slice(guestArchive.originalCount);
-        guestArchive.sheet.getRange(guestArchive.originalCount + 2, 1, appended.length, 5).setValues(appended);
-      }
-    }
   } finally {
     lock.releaseLock();
   }
 }
 
 function readAttendance_(ss, members, date, visibleRows) {
-  const matrix = readMatrixAttendance_(ss, members, date, visibleRows);
-  const byName = new Map();
-  members.forEach(member => {
-    const key = cleanName_(member.name).toLocaleLowerCase();
-    if (!byName.has(key)) byName.set(key, []);
-    byName.get(key).push(member);
-  });
-  const combined = new Map(matrix.map(item => [item.memberId, item]));
-  readGuestAttendance_(ss, date).forEach(item => {
-    const matches = byName.get(cleanName_(item.name).toLocaleLowerCase()) || [];
-    const target = matches.length === 1 ? matches[0] : null;
-    const memberId = target ? target.id : item.memberId;
-    const old = combined.get(memberId);
-    if (!old || (!old.status && item.status === 'present')) {
-      combined.set(memberId, { ...item, memberId, guest: old?.guest || !target || !target.isMember });
-    }
-  });
-  return [...combined.values()];
-}
-
-function guestAttendanceSheet_(ss) {
-  const name='GuestAttendance';
-  let sheet=ss.getSheetByName(name);
-  if(!sheet) { sheet=ss.insertSheet(name); sheet.getRange(1,1,1,5).setValues([['date','memberId','name','status','updatedAt']]); sheet.setFrozenRows(1); }
-  return sheet;
-}
-
-function upsertGuestAttendance_(ss, date, id, name, status, updatedAt) {
-  const sheet = guestAttendanceSheet_(ss);
-  const last = sheet.getLastRow();
-  const rows = last > 1 ? sheet.getRange(2, 1, last - 1, 5).getDisplayValues() : [];
-  const index = rows.findIndex(row => row[0] === date && row[1] === id);
-  const row = index >= 0 ? index + 2 : Math.max(2, last + 1);
-  sheet.getRange(row, 1, 1, 5).setValues([[date, id, name, status, iso_(updatedAt)]]);
-}
-
-function updateGuestAttendanceIfExists_(ss, date, id, name, status, updatedAt) {
-  const sheet = ss.getSheetByName('GuestAttendance');
-  if (!sheet || sheet.getLastRow() < 2) return;
-  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 5).getDisplayValues();
-  const index = rows.findIndex(row => row[0] === date && row[1] === id);
-  if (index < 0) return;
-  sheet.getRange(index + 2, 1, 1, 5).setValues([[date, id, name, status, iso_(updatedAt)]]);
-}
-
-function readGuestAttendance_(ss, date) {
-  const sheet = ss.getSheetByName('GuestAttendance');
-  if (!sheet || sheet.getLastRow() < 2) return [];
-  const matches = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1)
-    .createTextFinder(String(date)).matchEntireCell(true).findAll();
-  return matches.map(cell => sheet.getRange(cell.getRow(), 1, 1, 5).getValues()[0])
-    .filter(row => String(row[0] || '') === String(date) && row[1] && row[2] && row[3] === 'present')
-    .map(row => ({memberId:String(row[1]),name:String(row[2]),status:'present',tag:'??',isMember:false,active:true,groupId:'',peerGroup:'',updatedAt:iso_(row[4]),guest:true}));
-}
-
-function migrateGuestAttendance_(ss, members) {
-  const sheet = ss.getSheetByName('GuestAttendance');
-  if (!sheet || sheet.getLastRow() < 2) return;
-  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 5).getValues();
-  const byName = new Map();
-  members.filter(member => member.isMember).forEach(member => {
-    const key = cleanName_(member.name).toLocaleLowerCase();
-    if (!byName.has(key)) byName.set(key, []);
-    byName.get(key).push(member);
-  });
-  let changed = false;
-  values.forEach(row => {
-    const matches = byName.get(cleanName_(row[2]).toLocaleLowerCase()) || [];
-    if (matches.length !== 1 || row[1] === matches[0].id) return;
-    row[1] = matches[0].id;
-    row[2] = matches[0].name;
-    changed = true;
-  });
-  if (changed) sheet.getRange(2, 1, values.length, 5).setValues(values);
+  return readMatrixAttendance_(ss, members, date, visibleRows);
 }
 
 function legacyAttendanceTypesSheet_(ss, mainSheet) {
@@ -761,15 +693,18 @@ function ensureAttendanceCountFormulas_(sheet, nameRows, lastColumn) {
     if (expected.some((row, index) => row[0] !== current[index]?.[0])) range.setFormulas(expected);
   }
   const labels = sheet.getRange(1, 11, sheet.getLastRow(), 1).getDisplayValues();
-  const totalRow = labels.findIndex(row => String(row[0] || '').trim() === '\uC804\uCCB4 \uCD9C\uC11D') + 1;
+  const totalRow = labels.findIndex(row => ['전체 출석', '회원 출석'].includes(String(row[0] || '').trim())) + 1;
   if (totalRow <= lastMemberRow || lastColumn < 13) return;
-  const expected = [Array.from({length: lastColumn - 12}, (_, index) => {
+  if (String(labels[totalRow]?.[0] || '').trim() !== '비회원 출석') sheet.insertRowAfter(totalRow);
+  sheet.getRange(totalRow, 11, 2, 1).setValues([['회원 출석'], ['비회원 출석']]);
+  // 합계는 이 시트(청년회 모임)의 O, △ 개수만 센다.
+  const expected = ['O', '△'].map(mark => Array.from({length: lastColumn - 12}, (_, index) => {
     const column = columnLabel_(index + 13);
-    return `=COUNTIF(${column}4:${column}${lastMemberRow},"O")+COUNTIF(${column}4:${column}${lastMemberRow},"\u25B3")`;
-  })];
-  const range = sheet.getRange(totalRow, 13, 1, expected[0].length);
+    return '=COUNTIF(' + column + '4:' + column + lastMemberRow + ',"' + mark + '")';
+  }));
+  const range = sheet.getRange(totalRow, 13, 2, expected[0].length);
   const current = range.getFormulas();
-  if (expected[0].some((formula, index) => formula !== current[0]?.[index])) range.setFormulas(expected);
+  if (expected.some((row, r) => row.some((formula, c) => formula !== current[r]?.[c]))) range.setFormulas(expected);
 }
 
 function columnLabel_(column) {
@@ -913,4 +848,46 @@ function iso_(value) {
 
 function today_() {
   return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+
+function readDeveloperLogs_(params) {
+  const expected = ATTENDANCE_SERVER_CONFIG.developerLogKey;
+  if (!expected || params.developerToken !== expected) return {ok:false,error:"개발자 인증이 필요합니다."};
+  const sheet = sourceSpreadsheet_().getSheetByName("MemberChangeLog");
+  if (!sheet || sheet.getLastRow()<2) return {ok:true,logs:[],nextCursor:""};
+  const end = params.cursor ? Math.min(Number(params.cursor),sheet.getLastRow()) : sheet.getLastRow();
+  if (!Number.isInteger(end) || end<2) return {ok:false,error:"Invalid cursor"};
+  const start=Math.max(2,end-49);
+  return {ok:true,logs:sheet.getRange(start,1,end-start+1,9).getDisplayValues().reverse(),nextCursor:start>2?String(start-1):""};
+}
+
+/**
+ * 출석 시트 A열(No.)에 태어난 해를 4자리로 채운다. B열 또래(예: 98, 02)를 보고 1998, 2002로 바꿔 넣는다.
+ * 청년이 추가·수정·제적될 때도 자동으로 다시 채운다. 지금 바로 채우려면 Apps Script에서 fillNoColumn을 실행한다.
+ */
+function fillNoColumn() {
+  const sheet = sourceSpreadsheet_().getSheetByName(MAIN_ATTENDANCE_SHEET);
+  const count = fillNoColumn_(sheet);
+  console.log(`No. 열 ${count}명 태어난 해 채움`);
+  return count;
+}
+
+function fillNoColumn_(sheet) {
+  if (!sheet || sheet.getLastRow() < 4) return 0;
+  const header = sheet.getRange(1, 1, 3, 1).getDisplayValues().flat().map(value => value.replace(/\s/g, '').toLowerCase());
+  if (!header.some(value => value === 'no' || value === 'no.')) throw new Error('A열 머리글이 No.가 아니에요.');
+  const lastRow = Math.max(...matrixNameRows_(sheet).map(row => row.row), 3);
+  if (lastRow < 4) return 0;
+  const rows = sheet.getRange(4, 2, lastRow - 3, 2).getDisplayValues();
+  let count = 0;
+  const values = rows.map(([peerGroup, name]) => {
+    const clean = cleanName_(name).replace(/\s/g, '');
+    const peer = String(peerGroup || '').trim();
+    if (!clean || /^(전체출석|합계|총계)$/.test(clean) || !/^\d{1,2}$/.test(peer)) return [''];
+    const year = Number(peer);
+    count++;
+    return [year >= 50 ? 1900 + year : 2000 + year];
+  });
+  sheet.getRange(4, 1, values.length, 1).setNumberFormat('0').setValues(values);
+  return count;
 }

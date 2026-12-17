@@ -9,7 +9,7 @@ export function parseLocalConfig(text) {
   if (syncUrl && !/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(syncUrl)) {
     throw new Error('.env.local의 SYNC_WEB_APP_URL을 확인해 주세요.');
   }
-  return { spreadsheetId, syncUrl, syncKey: env.SYNC_ACCESS_KEY || '', organizationName: env.ORGANIZATION_NAME || '청년부' };
+  return { developerVerifier: env.DEVELOPER_VERIFIER || '', spreadsheetId, syncUrl, syncKey: env.SYNC_ACCESS_KEY || '', organizationName: env.ORGANIZATION_NAME || '청년부' };
 }
 
 export async function readLocalConfig() {

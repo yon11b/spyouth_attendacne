@@ -1,0 +1,12 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const ctx=vm.createContext({ATTENDANCE_SERVER_CONFIG:{spreadsheetId:'test'}});
+vm.runInContext(fs.readFileSync('Code.gs','utf8'),ctx);
+const records=[];
+ctx.guestAttendanceSheet_=()=>({getLastRow:()=>records.length+1,getRange:(r,c)=>({getDisplayValues:()=>records.map(x=>x.slice(0,2)),setValues:v=>{if(r>1)records[r-2].splice(c-1,v[0].length,...v[0]);}})});
+ctx.upsertGuestAttendance_=(_,date,id,name,status,time)=>{const row=[date,id,name,status,time];const i=records.findIndex(x=>x[0]===date&&x[1]===id);if(i<0)records.push(row);else records[i]=row;};
+const sheet={getLastColumn:()=>14,getRange:r=>({getDisplayValues:()=>[r===1?[...Array(12).fill(''),'1월','']:[...Array(12).fill(''),'3','10']],getValues:()=>[[...Array(12).fill(''),'O','△']]})};
+ctx.archiveMemberAttendance_({},sheet,{id:'member',name:'Test',matrixRow:4,isMember:true});
+assert.equal(records.length,2);assert.equal(records[0][5],'O');assert.equal(records[1][5],'△');assert.equal(records[0][6],true);
+ctx.archiveMemberAttendance_({},sheet,{id:'member',name:'Test',matrixRow:4,isMember:true});assert.equal(records.length,2);
+const html=fs.readFileSync('index.html','utf8');assert.ok(!html.includes('id="importOpen"'));assert.ok(!html.includes('id="exportCsv"'));assert.ok(html.includes('tabindex="-1" autofocus'));
+console.log('PASS: archive preserves dates and symbols; repeat archive does not duplicate; removed controls');

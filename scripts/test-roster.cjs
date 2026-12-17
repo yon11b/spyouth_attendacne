@@ -42,6 +42,7 @@ const sheet = {
  getRange:(r,c,h,w)=>({getDisplayValues:()=>{
   if(r===1)return [[...Array(13).fill(''),'1\uC6D4','']];
   if(r===2)return [[...Array(13).fill(''),'3','10']];
+  if(c===12&&w===2)return [];
   if(c===2&&w===6)return rows;
   if(c===4&&w===1)return rows.map(row=>[row[2]]);
   throw new Error(`unexpected display range ${r}:${c}:${h}:${w}`);
@@ -89,14 +90,15 @@ assert.equal(backend.matrixDateColumn_(movedDateSheet,'2027-01-10'),14);
 assert.equal(backend.matrixDateColumn_(movedDateSheet,'2027-02-07'),15);
 assert.equal(backend.pull_('2027-01-04').attendanceDateAvailable,false);
 const countFormulas=new Map();
-const countSheet={getLastRow:()=>6,getRange:(r,c,h,w)=>({
+const countSheet={getParent:()=>ss,insertRowAfter:()=>{},getLastRow:()=>6,getRange:(r,c,h,w)=>({
   getFormulas:()=>Array.from({length:h},(_,ri)=>Array.from({length:w},(_,ci)=>countFormulas.get(`${r+ri}:${c+ci}`)||'')),
   setFormulas:values=>values.forEach((line,ri)=>line.forEach((value,ci)=>countFormulas.set(`${r+ri}:${c+ci}`,value))),
-  getDisplayValues:()=>r===1&&c===11?Array.from({length:h},(_,ri)=>[ri===5?'전체 출석':'']):Array.from({length:h},()=>[''])
+  setValues:()=>{},getDisplayValues:()=>r===1&&c===11?Array.from({length:h},(_,ri)=>[ri===5?'전체 출석':'']):Array.from({length:h},()=>[''])
 })};
 backend.ensureAttendanceCountFormulas_(countSheet,[{row:4},{row:5}],64);
 assert.equal(countFormulas.get('4:9'),'=COUNTIF(M4:BL4,"O")+COUNTIF(M4:BL4,"\u25B3")');
-assert.equal(countFormulas.get('6:13'),'=COUNTIF(M4:M5,"O")+COUNTIF(M4:M5,"\u25B3")');
+assert.equal(countFormulas.get('6:13'),'=COUNTIF(M4:M5,"O")');
+assert.equal(countFormulas.get('7:13'),'=COUNTIF(M4:M5,"△")');
 backend.syncAttendance_('2027-01-03',result.members.filter(m=>m.isMember).map(m=>({memberId:m.id,status:'present'})));
 assert.deepEqual(writes,[{cells:['N4','N7'],value:'O'}]);
 const guest = result.members.find(m=>!m.isMember);

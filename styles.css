@@ -200,6 +200,7 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 .import-status { margin-top: 10px; color: var(--muted); font-size: 12px; }
 .toast { position: fixed; z-index: 10; left: 50%; bottom: calc(83px + env(safe-area-inset-bottom)); max-width: calc(100vw - 36px); padding: 11px 16px; border-radius: 12px; color: #fff; background: #292b3a; box-shadow: var(--shadow); font-size: 12px; opacity: 0; pointer-events: none; transform: translate(-50%, 8px); transition: opacity .18s ease, transform .18s ease; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+.toast[popover] { inset: auto; left: 50%; bottom: calc(83px + env(safe-area-inset-bottom)); margin: 0; border: 0; overflow: visible; }
 
 @media (min-width: 700px) {
   body { padding: 20px 0; }
@@ -227,7 +228,7 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 }
 
 .people-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, .72fr); gap: 8px; margin: 12px 0 10px; }
-.member-search-controls { grid-template-columns: 1fr; }
+.member-search-controls { grid-template-columns: minmax(0, 1fr) minmax(120px, .5fr); }
 .people-controls input, .people-controls select { width: 100%; min-width: 0; min-height: 43px; padding: 0 12px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); background: var(--surface); font: inherit; font-size: 13px; }
 .member-check { display: flex !important; align-items: center; gap: 9px; }
 .member-check input { width: 18px !important; min-height: 18px !important; margin: 0 !important; accent-color: var(--primary); }
@@ -247,3 +248,26 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.04em; }
 #deleteMemberDialog .dialog-actions button { min-width: 76px; min-height: 43px; }
 .member-row-editable { cursor: pointer; }
 .member-row-editable:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+#developerLogs { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; font-size: 12px; }
+
+.developer-credit { margin-top: 10px; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 12px; }
+.developer-credit button { background: none; border: 0; padding: 4px 8px; color: inherit; font: inherit; }
+.developer-credit a { color: inherit; text-decoration: none; }
+
+#developerDialog { padding: 16px 24px 28px; }
+#developerDialog .dialog-title { margin-bottom: 24px; }
+#developerDialog label { margin-top: 0; }
+.developer-auth-actions { display: flex; justify-content: flex-end; margin-top: 20px; }
+.developer-auth-actions button { min-height: 44px; min-width: 100px; }
+#developerStatus:empty { display: none; }
+#developerPanel { margin-top: 24px; padding-top: 20px; border-top: 1px solid #e1e2ea; }
+.developer-log-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+.developer-log-actions button { min-height: 44px; }
+#developerLogs { margin: 0; padding: 16px; line-height: 1.7; border: 1px solid #e1e2ea; border-radius: 12px; background: #fff; }
+
+.bottom-nav.developer-nav { grid-template-columns: repeat(5, 1fr); }
+#logsTab[hidden] { display: none; }
+#logsPage .page-title { flex-wrap: wrap; gap: 12px; }
+#sheetLogsStatus { margin: 18px 0; }
+#sheetLogs .settings-card p { overflow-wrap: anywhere; }

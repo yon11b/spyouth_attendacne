@@ -9,7 +9,7 @@ const [html, css, js, backend, config] = await Promise.all([
   readLocalConfig(),
 ]);
 const clientConfig = `globalThis.ATTENDANCE_CONFIG = ${scriptJSON(config)};\n`;
-const serverConfig = `const ATTENDANCE_SERVER_CONFIG = ${scriptJSON({spreadsheetId: config.spreadsheetId})};\n`;
+const serverConfig = `const ATTENDANCE_SERVER_CONFIG = ${scriptJSON({spreadsheetId: config.spreadsheetId, developerLogKey: config.developerVerifier?.split(':')[1] || ''})};\n`;
 const bundled = html
   .replace('<script src="config.local.js"></script>', () => `<script>\n${clientConfig}</script>`)
   .replace('<link rel="stylesheet" href="styles.css" />', () => `<style>\n${css}\n</style>`)
